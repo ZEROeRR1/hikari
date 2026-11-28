@@ -487,6 +487,7 @@ class HikariApp : Application() {
         }
         Http.init()
         setupImageLoader()
+        appScope.launch { trimDiskCaches() }
         CoroutineScope(Dispatchers.IO).launch {
             runCatching { elementBlocks = store.elementBlocks() }
             runCatching { com.hikari.app.player.PlayerSkins.setCurrent(store.playerSkin()) }
@@ -1023,6 +1024,61 @@ class HikariApp : Application() {
             .trim()
     }
 
+    /** Startup LRU trim for non-Coil cacheDir files (leftover APKs, probe
+     *  temp files, and base64 poster disk tokens) so storage stays bounded. */
+    private fun trimDiskCaches() {
+        runCatching {
+            val root = cacheDir ?: return
+            val now = System.currentTimeMillis()
+            val staleCutoff = now - TimeUnit.HOURS.toMillis(24)
+            var freed = 0L
+            val candidates = ArrayList<File>()
+            fun collect(dir: File) {
+                val children = dir.listFiles() ?: return
+                for (f in children) {
+                    if (f.isDirectory) {
+                        if (f.name == "coil_image_cache") continue
+                        collect(f)
+                    } else if (f.isFile) {
+                        val name = f.name.lowercase()
+                        val isTemp = name.endsWith(".apk") ||
+                            name.endsWith(".tmp") ||
+                            (name.startsWith("probe-") && name.endsWith(".js"))
+                        if (isTemp && f.lastModified() < staleCutoff) {
+                            val len = f.length()
+                            if (f.delete()) freed += len
+                        } else {
+                            candidates.add(f)
+                        }
+                    }
+                }
+            }
+            collect(root)
+            val maxBytes = if (com.hikari.app.data.PerfMode.tvDevice) {
+                64L * 1024 * 1024
+            } else {
+                128L * 1024 * 1024
+            }
+            var total = 0L
+            for (f in candidates) total += f.length()
+            if (total > maxBytes) {
+                candidates.sortBy { it.lastModified() }
+                for (f in candidates) {
+                    if (total <= maxBytes) break
+                    val len = f.length()
+                    if (f.delete()) {
+                        total -= len
+                        freed += len
+                    }
+                }
+            }
+            if (freed > 0L) {
+                val mb = freed / (1024.0 * 1024.0)
+                Logs.log("Cache", "startup trim freed %.1f MB from cacheDir".format(mb))
+            }
+        }
+    }
+
     private fun setupImageLoader() {
         runCatching {
             val dispatcher = Dispatcher().apply {
@@ -1144,9 +1200,14 @@ class HikariApp : Application() {
                         .build()
                 }
                 .diskCache {
+                    val diskCap = if (com.hikari.app.data.PerfMode.tvDevice) {
+                        100L * 1024 * 1024
+                    } else {
+                        150L * 1024 * 1024
+                    }
                     coil.disk.DiskCache.Builder()
                         .directory(File(cacheDir, "coil_image_cache"))
-                        .maxSizeBytes(250L * 1024 * 1024)
+                        .maxSizeBytes(diskCap)
                         .build()
                 }
                 .build()
