@@ -6528,6 +6528,86 @@ private fun RepoPluginsView(
             }
         }
     }
+    val distinctEntries: List<RepoListEntry> = remember(entries) {
+        entries.distinctBy { it.key }
+    }
+    val installedMatchIndex = remember(providers, installedUrls) {
+        val byKey = HashMap<String, ContentProvider>(providers.size * 2)
+        val keysSet = HashSet<String>(installedUrls.size + providers.size * 2)
+        keysSet.addAll(installedUrls)
+        for (p in providers) {
+            val url = p.config.url
+            val id = p.config.id
+            if (url.isNotBlank()) {
+                byKey.putIfAbsent(url, p)
+                keysSet.add(url)
+            }
+            if (id.isNotBlank()) {
+                byKey.putIfAbsent(id, p)
+                keysSet.add(id)
+            }
+            val extra = p.config.extra ?: continue
+            val source = if (p.config.type == ProviderType.HIKARI) extra.substringBeforeLast('|') else extra
+            for (k in SourceUrls.matchKeys(source)) {
+                byKey.putIfAbsent(k, p)
+                keysSet.add(k)
+            }
+        }
+        Pair(byKey, keysSet)
+    }
+    val (installedByMatchKey, allInstalledMatchKeys) = installedMatchIndex
+    fun resolveInstalledProvider(plugin: Cs3RepoPlugin): ContentProvider? {
+        installedByMatchKey[plugin.url]?.let { return it }
+        if (com.hikari.app.kotatsu.fork.ForkVideoProvider.isForkVideoPluginUrl(plugin.url)) {
+            val oe = com.hikari.app.kotatsu.fork.ForkVideoProvider.ownerEnumOfPluginUrl(plugin.url)
+            if (oe != null) {
+                installedByMatchKey[com.hikari.app.kotatsu.fork.ForkVideoProvider.idOf(oe.first, oe.second)]?.let { return it }
+            }
+        }
+        if (plugin.url.startsWith(com.hikari.app.kotatsu.KotatsuRegistry.PLUGIN_SCHEME)) {
+            if (com.hikari.app.kotatsu.fork.ForkRegistry.isForkMangaPluginUrl(plugin.url)) {
+                val enum = com.hikari.app.kotatsu.fork.ForkRegistry.enumNameOfForkPluginUrl(plugin.url)
+                if (enum != null) {
+                    val fid = if (com.hikari.app.kotatsu.fork.ForkRegistry.isForkSkPluginUrl(plugin.url))
+                        com.hikari.app.kotatsu.fork.ForkRegistry.PREFIX_SK + enum
+                    else com.hikari.app.kotatsu.fork.ForkRegistry.PREFIX_HANY + enum
+                    installedByMatchKey[fid]?.let { return it }
+                }
+            }
+            val kid = com.hikari.app.kotatsu.KotatsuRegistry.PREFIX +
+                com.hikari.app.kotatsu.KotatsuRegistry.enumNameOfPluginUrl(plugin.url)
+            installedByMatchKey[kid]?.let { return it }
+        }
+        for (k in SourceUrls.matchKeys(plugin.url)) {
+            installedByMatchKey[k]?.let { return it }
+        }
+        return installedProviderFor(plugin, providers)
+    }
+    fun isPluginInstalledFast(pluginUrl: String): Boolean {
+        if (pluginUrl in allInstalledMatchKeys) return true
+        return SourceUrls.anyKeyIn(pluginUrl, allInstalledMatchKeys)
+    }
+    val headerCounts = remember(plugins, allInstalledMatchKeys, installedByMatchKey, testStatus) {
+        var u = 0
+        var i = 0
+        var t = 0
+        var o = 0
+        for (p in plugins) {
+            val isInst = isPluginInstalledFast(p.url)
+            if (!isInst && !isDartOnlyPlugin(p)) u++
+            if (isInst) i++
+            val target = resolveInstalledProvider(p)
+            val key = if (target != null) "inst::" + target.config.id else "repo::" + p.url
+            val st = testStatus[key]
+            if (st?.testing == true) t++
+            if (st?.ok == true) o++
+        }
+        intArrayOf(u, i, t, o)
+    }
+    val uninstalled = headerCounts[0]
+    val installedHere = headerCounts[1]
+    val testingHere = headerCounts[2]
+    val okHere = headerCounts[3]
     Column(Modifier.fillMaxSize()) {
         val unit = when (repo.kind) {
             RepoKind.HIKARI -> "extension"
@@ -6671,18 +6751,6 @@ private fun RepoPluginsView(
                 bottom = LocalTaskbarInset.current + 24.dp,
             )
         ) {
-            val uninstalled = plugins.count { !SourceUrls.anyKeyIn(it.url, installedUrls) && !isDartOnlyPlugin(it) }
-            val installedHere = plugins.count { SourceUrls.anyKeyIn(it.url, installedUrls) }
-            val testingHere = plugins.count { p ->
-                val target = installedProviderFor(p, providers)
-                val key = if (target != null) "inst::" + target.config.id else "repo::" + p.url
-                testStatus[key]?.testing == true
-            }
-            val okHere = plugins.count { p ->
-                val target = installedProviderFor(p, providers)
-                val key = if (target != null) "inst::" + target.config.id else "repo::" + p.url
-                testStatus[key]?.ok == true
-            }
             if (plugins.isNotEmpty() && filter.isBlank() && kindFilter.isBlank()) {
                 item {
                     OutlinedButton(
@@ -6783,18 +6851,17 @@ private fun RepoPluginsView(
                         // TV: the reference 2-per-row plugin grid. Group
                         // headers stay full-width; consecutive plugin entries
                         // pair into one grid line (never across a header).
-                        val tvEntries = entries.distinctBy { it.key }
                         var tvIndex = 0
-                        while (tvIndex < tvEntries.size) {
-                            val head = tvEntries[tvIndex] as? RepoListEntry.Head
+                        while (tvIndex < distinctEntries.size) {
+                            val head = distinctEntries[tvIndex] as? RepoListEntry.Head
                             if (head != null) {
                                 item(key = head.key) { RepoGroupHeader(head.title, head.count) }
                                 tvIndex += 1
                                 continue
                             }
-                            val first = tvEntries[tvIndex] as? RepoListEntry.Row
+                            val first = distinctEntries[tvIndex] as? RepoListEntry.Row
                             if (first == null) { tvIndex += 1; continue }
-                            val second = tvEntries.getOrNull(tvIndex + 1) as? RepoListEntry.Row
+                            val second = distinctEntries.getOrNull(tvIndex + 1) as? RepoListEntry.Row
                             item(key = "tvplug-" + first.key + "|" + (second?.key ?: "single")) {
                                 Row(
                                     Modifier
@@ -6807,7 +6874,7 @@ private fun RepoPluginsView(
                                             p = first.plugin,
                                             repo = repo,
                                             providers = providers,
-                                            installedUrls = installedUrls,
+                                            installedUrls = allInstalledMatchKeys,
                                             outdatedUrls = outdatedUrls,
                                             onInstall = { onInstall(first.plugin) },
                                             onUninstall = { onUninstall(first.plugin) },
@@ -6822,7 +6889,7 @@ private fun RepoPluginsView(
                                                 p = second.plugin,
                                                 repo = repo,
                                                 providers = providers,
-                                                installedUrls = installedUrls,
+                                                installedUrls = allInstalledMatchKeys,
                                                 outdatedUrls = outdatedUrls,
                                                 onInstall = { onInstall(second.plugin) },
                                                 onUninstall = { onUninstall(second.plugin) },
@@ -6839,39 +6906,31 @@ private fun RepoPluginsView(
                             tvIndex += if (second != null) 2 else 1
                         }
                     } else {
-                        items(entries.distinctBy { it.key }, key = { it.key }) { entry ->
+                        items(distinctEntries, key = { it.key }) { entry ->
                     when (entry) {
                         is RepoListEntry.Head -> RepoGroupHeader(entry.title, entry.count)
                         is RepoListEntry.Row -> {
                             val p = entry.plugin
+                            val target = resolveInstalledProvider(p)
+                            val statusKey = if (target != null) "inst::" + target.config.id else "repo::" + p.url
+                            val testState = testStatus[statusKey]
+                            val isInst = isPluginInstalledFast(p.url)
+                            val isOutdated = isInst && SourceUrls.anyKeyIn(p.url, outdatedUrls)
                             PluginRow(
                                 p = p,
-                                installed = SourceUrls.anyKeyIn(p.url, installedUrls),
+                                installed = isInst,
                                 onInstall = { onInstall(p) },
                                 onUninstall = { onUninstall(p) },
-                                testText = run {
-                                    val target = installedProviderFor(p, providers)
-                                    val key = if (target != null) "inst::" + target.config.id else "repo::" + p.url
-                                    testStatus[key]?.text
-                                },
-                                testOk = run {
-                                    val target = installedProviderFor(p, providers)
-                                    val key = if (target != null) "inst::" + target.config.id else "repo::" + p.url
-                                    testStatus[key]?.ok == true
-                                },
-                                testing = run {
-                                    val target = installedProviderFor(p, providers)
-                                    val key = if (target != null) "inst::" + target.config.id else "repo::" + p.url
-                                    testStatus[key]?.testing == true
-                                },
+                                testText = testState?.text,
+                                testOk = testState?.ok == true,
+                                testing = testState?.testing == true,
                                 onTest = {
-                                    val target = installedProviderFor(p, providers)
                                     if (target != null) onTestInstalled(target.config.id)
                                     else onTestDownload(p)
                                 },
                                 onSettings = repoPluginSettingsTarget(p, providers, cs3SettingsIds)
-                                    ?.let { target -> { onOpenSettings(target) } },
-                                updateAvailable = SourceUrls.anyKeyIn(p.url, outdatedUrls),
+                                    ?.let { t -> { onOpenSettings(t) } },
+                                updateAvailable = isOutdated,
                                 onUpdate = { onUpdate(p) },
                                 kind = repo.kind,
                                 repoUrl = repo.url,

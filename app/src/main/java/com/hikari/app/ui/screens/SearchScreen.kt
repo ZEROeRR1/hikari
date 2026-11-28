@@ -75,7 +75,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -319,7 +324,23 @@ fun SearchScreen(
     // user's 0.
     val context = LocalContext.current
     val searchFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    val focusManager = LocalFocusManager.current
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    val dismissKeyboard: () -> Unit = {
+        focusManager.clearFocus()
+        keyboard?.hide()
+    }
+    val dismissOnScroll = remember(focusManager, keyboard) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput) {
+                    focusManager.clearFocus()
+                    keyboard?.hide()
+                }
+                return Offset.Zero
+            }
+        }
+    }
     val searchIsTv = TvMode.current()
     // Keyboard on EVERY visit: the old one-shot flag survived tab switches
     // (saved state), so the keyboard only ever opened the first time. The
@@ -621,6 +642,10 @@ fun SearchScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .imePadding()
+            .nestedScroll(dismissOnScroll)
+            .pointerInput(Unit) {
+                detectTapGestures(onTap = { dismissKeyboard() })
+            }
     ) {
         if (TvMode.current()) {
             com.hikari.app.tv.TvScreenHeader(title = tr("Search"), subtitle = if (selected.isEmpty()) tr("All providers") else if (soleName != null) soleName else tr("%s sources").replace("%s", selected.size.toString()))
@@ -645,7 +670,7 @@ fun SearchScreen(
                 onSearch = {
                     suggestOpen = false
                     vm.submit(vm.query.value)
-                    keyboard?.hide()
+                    dismissKeyboard()
                 },
             ),
             modifier = Modifier
@@ -762,6 +787,7 @@ fun SearchScreen(
                             suggestOpen = false
                             vm.setQuery(past)
                             vm.submit(past)
+                            dismissKeyboard()
                         },
                         onDelete = { vm.forgetSearch(past) },
                     )
@@ -1058,6 +1084,7 @@ fun SearchScreen(
                     exploreGenreKey = genre
                     vm.setQuery("")
                     vm.submit("")
+                    dismissKeyboard()
                 },
             )
         } else if (!searching && results.isEmpty() && collectionHits.isEmpty()) {
