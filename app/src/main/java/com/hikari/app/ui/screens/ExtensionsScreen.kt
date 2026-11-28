@@ -5342,6 +5342,9 @@ private fun RepoBrowserView(
     // LazyListScope (and the search-items helper) cannot call TvMode itself.
     val tvBrowser = com.hikari.app.tv.TvMode.current()
     val cs3SettingsIds = rememberCs3SettingsIds(providers)
+    val installedIndex = remember(providers, installedUrls) {
+        InstalledProviderIndex(providers, installedUrls)
+    }
     LaunchedEffect(query) {
         if (query.isNotBlank()) onEnsureReposLoaded()
     }
@@ -5604,6 +5607,7 @@ private fun RepoBrowserView(
                 reinstallFor = reinstallFor,
                 onRepairAllMissing = onRepairAllMissing,
                 tv = tvBrowser,
+                installedIndex = installedIndex,
             )
             return@LazyColumn
         }
@@ -6130,6 +6134,69 @@ private fun SourceLangSourceRow(
     }
 }
 
+private class InstalledProviderIndex(
+    private val providers: List<ContentProvider>,
+    installedUrls: Set<String>,
+) {
+    private val byKey = HashMap<String, ContentProvider>(providers.size * 2)
+    val allKeys = HashSet<String>(installedUrls.size + providers.size * 2)
+
+    init {
+        allKeys.addAll(installedUrls)
+        for (p in providers) {
+            val url = p.config.url
+            val id = p.config.id
+            if (url.isNotBlank()) {
+                byKey.putIfAbsent(url, p)
+                allKeys.add(url)
+            }
+            if (id.isNotBlank()) {
+                byKey.putIfAbsent(id, p)
+                allKeys.add(id)
+            }
+            val extra = p.config.extra ?: continue
+            val source = if (p.config.type == ProviderType.HIKARI) extra.substringBeforeLast('|') else extra
+            for (k in SourceUrls.matchKeys(source)) {
+                byKey.putIfAbsent(k, p)
+                allKeys.add(k)
+            }
+        }
+    }
+
+    fun isInstalled(pluginUrl: String): Boolean {
+        if (pluginUrl in allKeys) return true
+        return SourceUrls.anyKeyIn(pluginUrl, allKeys)
+    }
+
+    fun resolve(plugin: Cs3RepoPlugin): ContentProvider? {
+        byKey[plugin.url]?.let { return it }
+        if (com.hikari.app.kotatsu.fork.ForkVideoProvider.isForkVideoPluginUrl(plugin.url)) {
+            val oe = com.hikari.app.kotatsu.fork.ForkVideoProvider.ownerEnumOfPluginUrl(plugin.url)
+            if (oe != null) {
+                byKey[com.hikari.app.kotatsu.fork.ForkVideoProvider.idOf(oe.first, oe.second)]?.let { return it }
+            }
+        }
+        if (plugin.url.startsWith(com.hikari.app.kotatsu.KotatsuRegistry.PLUGIN_SCHEME)) {
+            if (com.hikari.app.kotatsu.fork.ForkRegistry.isForkMangaPluginUrl(plugin.url)) {
+                val enum = com.hikari.app.kotatsu.fork.ForkRegistry.enumNameOfForkPluginUrl(plugin.url)
+                if (enum != null) {
+                    val fid = if (com.hikari.app.kotatsu.fork.ForkRegistry.isForkSkPluginUrl(plugin.url))
+                        com.hikari.app.kotatsu.fork.ForkRegistry.PREFIX_SK + enum
+                    else com.hikari.app.kotatsu.fork.ForkRegistry.PREFIX_HANY + enum
+                    byKey[fid]?.let { return it }
+                }
+            }
+            val kid = com.hikari.app.kotatsu.KotatsuRegistry.PREFIX +
+                com.hikari.app.kotatsu.KotatsuRegistry.enumNameOfPluginUrl(plugin.url)
+            byKey[kid]?.let { return it }
+        }
+        for (k in SourceUrls.matchKeys(plugin.url)) {
+            byKey[k]?.let { return it }
+        }
+        return installedProviderFor(plugin, providers)
+    }
+}
+
 private fun LazyListScope.extensionsSearchItems(
     query: String,
     repos: List<Cs3Repo>,
@@ -6158,7 +6225,9 @@ private fun LazyListScope.extensionsSearchItems(
     /** The reference 2-per-row grid instead of phone rows. Passed in (rather
      *  than read here) because a LazyListScope cannot call TvMode itself. */
     tv: Boolean = false,
+    installedIndex: InstalledProviderIndex? = null,
 ) {
+    val index = installedIndex ?: InstalledProviderIndex(providers, installedUrls)
     val q = query.trim()
     val installedMatches = providers.filter { it.config.name.contains(q, ignoreCase = true) }
     val pluginMatches = repos.flatMap { repo ->
@@ -6240,7 +6309,7 @@ private fun LazyListScope.extensionsSearchItems(
                                     p = p,
                                     repo = repo,
                                     providers = providers,
-                                    installedUrls = installedUrls,
+                                    installedUrls = index.allKeys,
                                     outdatedUrls = outdatedUrls,
                                     onInstall = {
                                         val twin = jsTwin
@@ -6284,34 +6353,26 @@ private fun LazyListScope.extensionsSearchItems(
                     m.second.url != p.url && !isDartOnlyPlugin(m.second) &&
                         m.second.name.equals(p.name, ignoreCase = true)
                 } else null
+                val target = index.resolve(p)
+                val statusKey = if (target != null) "inst::" + target.config.id else "repo::" + p.url
+                val testState = testStatus[statusKey]
+                val isInst = index.isInstalled(p.url)
+                val isOutdated = isInst && SourceUrls.anyKeyIn(p.url, outdatedUrls)
                 PluginRow(
                     p = p,
-                    installed = SourceUrls.anyKeyIn(p.url, installedUrls),
+                    installed = isInst,
                     onInstall = { onInstallPlugin(p, repo.kind) },
                     onUninstall = { onUninstallPlugin(p, repo.kind) },
-                    testText = run {
-                        val target = installedProviderFor(p, providers)
-                        val key = if (target != null) "inst::" + target.config.id else "repo::" + p.url
-                        testStatus[key]?.text
-                    },
-                    testOk = run {
-                        val target = installedProviderFor(p, providers)
-                        val key = if (target != null) "inst::" + target.config.id else "repo::" + p.url
-                        testStatus[key]?.ok == true
-                    },
-                    testing = run {
-                        val target = installedProviderFor(p, providers)
-                        val key = if (target != null) "inst::" + target.config.id else "repo::" + p.url
-                        testStatus[key]?.testing == true
-                    },
+                    testText = testState?.text,
+                    testOk = testState?.ok == true,
+                    testing = testState?.testing == true,
                     onTest = {
-                        val target = installedProviderFor(p, providers)
                         if (target != null) onTestInstalled(target.config.id)
                         else onTestDownload(p)
                     },
-                    onSettings = repoPluginSettingsTarget(p, providers, cs3SettingsIds)
-                        ?.let { target -> { onOpenSettings(target) } },
-                    updateAvailable = SourceUrls.anyKeyIn(p.url, outdatedUrls),
+                    onSettings = target?.takeIf { hasSettingsScreen(it, cs3SettingsIds) }
+                        ?.let { t -> { onOpenSettings(t) } },
+                    updateAvailable = isOutdated,
                     onUpdate = { onUpdatePlugin(p, repo.kind) },
                     kind = repo.kind,
                     repoUrl = repo.url,
