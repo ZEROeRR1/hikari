@@ -318,11 +318,19 @@ class MainActivity : AppCompatActivity() {
             var updateChecked by remember { mutableStateOf(false) }
             LaunchedEffect(Unit) {
                 // One quiet check on launch — the dialog only appears when a
-                // newer build exists on GitHub.
-                runCatching { Updater.checkForUpdate() }
-                    .getOrNull()
-                    ?.takeIf { it.available }
-                    ?.let { showUpdateDialog = true }
+                // newer build exists on GitHub and launch checks are enabled.
+                val checkOnLaunch = runCatching {
+                    getSharedPreferences(
+                        "hikari_update_prefs",
+                        android.content.Context.MODE_PRIVATE
+                    ).getBoolean("check_updates_on_launch", true)
+                }.getOrDefault(true)
+                if (checkOnLaunch) {
+                    runCatching { Updater.checkForUpdate() }
+                        .getOrNull()
+                        ?.takeIf { it.available }
+                        ?.let { showUpdateDialog = true }
+                }
                 updateChecked = true
             }
 
