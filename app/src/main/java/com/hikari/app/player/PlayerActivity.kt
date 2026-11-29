@@ -20696,6 +20696,47 @@ class PlayerActivity : ComponentActivity() {
             leaveAfterDownloadPick()
             return
         }
+        val hasRefererOrOrigin = src.headers.keys.any { k ->
+            k.equals("Referer", ignoreCase = true) || k.equals("Origin", ignoreCase = true)
+        }
+        if (!hasRefererOrOrigin) {
+            launchExternalManagerWithHeaders(src, src.headers)
+            return
+        }
+        val strippedHeaders = src.headers.filterKeys { k ->
+            !k.equals("Referer", ignoreCase = true) && !k.equals("Origin", ignoreCase = true)
+        }
+        // Fast adaptive probe: test if the CDN accepts a 1-byte request without Referer/Origin.
+        // If 200/206 -> send clean headers (avoids 429 rate-limits in 1DM+).
+        // If 401/403 -> keep Referer/Origin so hotlink-protected servers still work.
+        lifecycleScope.launch {
+            val chosenHeaders = withTimeoutOrNull(3_000L) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val probeClient = PlayerHttp.client.newBuilder()
+                            .connectTimeout(2_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            .readTimeout(2_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            .build()
+                        val reqBuilder = okhttp3.Request.Builder()
+                            .url(src.url)
+                            .header("Range", "bytes=0-0")
+                        strippedHeaders.forEach { (k, v) ->
+                            if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
+                        }
+                        if (strippedHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                            reqBuilder.header("User-Agent", Http.UA)
+                        }
+                        probeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                            if (resp.code == 401 || resp.code == 403) src.headers else strippedHeaders
+                        }
+                    }.getOrDefault(strippedHeaders)
+                }
+            } ?: strippedHeaders
+            launchExternalManagerWithHeaders(src, chosenHeaders)
+        }
+    }
+
+    private fun launchExternalManagerWithHeaders(src: PlayerSource, headers: Map<String, String>) {
         runCatching {
             val uri = android.net.Uri.parse(src.url)
             val fileName = buildString {
@@ -20711,10 +20752,10 @@ class PlayerActivity : ComponentActivity() {
                     putExtra("extra_filename", fileName)
                     putExtra("title", fileName)
                 }
-                // Pass HTTP headers (Referer, User-Agent, Cookie) so CDNs don't block 1DM+
-                if (src.headers.isNotEmpty()) {
+                // Pass adapted HTTP headers so neither 429-sensitive CDNs nor 403 hotlink hosts break 1DM+
+                if (headers.isNotEmpty()) {
                     val headerBundle = android.os.Bundle()
-                    src.headers.forEach { (k, v) -> headerBundle.putString(k, v) }
+                    headers.forEach { (k, v) -> headerBundle.putString(k, v) }
                     putExtra("android.media.intent.extra.HTTP_HEADERS", headerBundle)
                     putExtra("extra_headers", headerBundle)
                 }
