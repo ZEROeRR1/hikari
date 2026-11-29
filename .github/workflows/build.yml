@@ -498,6 +498,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          VER_NAME=$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n1)
+          VER_CODE=$(sed -n 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' app/build.gradle.kts | head -n1)
+          REL_TITLE="Continuous build"
+          if [ -n "$VER_NAME" ]; then
+            REL_TITLE="Continuous build — v$VER_NAME"
+          fi
+          SHORT_SHA="${GITHUB_SHA::7}"
+          REL_NOTES="Version: ${VER_NAME:-unknown} (build ${VER_CODE:-unknown}, commit $SHORT_SHA). Signed test APKs, auto-built from main. hikari-signed.apk is the universal build; the arm64-v8a / armeabi-v7a ones are smaller and for that processor type only."
           cp "app/build/outputs/apk/release/$APK_UNIVERSAL" hikari-signed.apk
           cp "app/build/outputs/apk/release/$APK_ARM64" hikari-arm64-v8a.apk
           cp "app/build/outputs/apk/release/$APK_ARM32" hikari-armeabi-v7a.apk
@@ -507,10 +515,12 @@ jobs:
               echo "continuous upload attempt $i failed (often a transient race with a concurrent build), retrying..."
               sleep 5
             done
+            gh release edit continuous --repo "$GITHUB_REPOSITORY" \
+              --title "$REL_TITLE" --notes "$REL_NOTES" || true
           else
             gh release create continuous hikari-signed.apk hikari-arm64-v8a.apk hikari-armeabi-v7a.apk --repo "$GITHUB_REPOSITORY" \
-              --title "Continuous build" \
-              --notes "Signed test APKs, auto-built from main. hikari-signed.apk is the universal build; the arm64-v8a / armeabi-v7a ones are smaller and for that processor type only." || true
+              --title "$REL_TITLE" \
+              --notes "$REL_NOTES" || true
           fi
 
       # ---- MAIN RELEASE: manual only, and only with the typed confirmation ----
