@@ -1210,7 +1210,7 @@ fun SettingsScreen(nav: NavHostController) {
                                         )
                                     },
                                     headlineContent = { Text(tr("GitHub")) },
-                                    supportingContent = { Text(tr("github.com/codegeasse1/hikari — releases & source")) },
+                                    supportingContent = { Text(tr("github.com/ZEROeRR1/hikari — open-source code")) },
                                     trailingContent = {
                                         Icon(
                                             Icons.AutoMirrored.Filled.KeyboardArrowRight,
@@ -1222,7 +1222,7 @@ fun SettingsScreen(nav: NavHostController) {
                                         context.startActivity(
                                             Intent(
                                                 Intent.ACTION_VIEW,
-                                                Uri.parse("https://github.com/codegeasse1/hikari")
+                                                Uri.parse("https://github.com/ZEROeRR1/hikari")
                                             )
                                         )
                                     }
@@ -1237,7 +1237,7 @@ fun SettingsScreen(nav: NavHostController) {
                                         )
                                     },
                                     headlineContent = { Text(tr("Telegram")) },
-                                    supportingContent = { Text(tr("t.me/CodegeasseHikari — help, bugs & feature requests")) },
+                                    supportingContent = { Text(tr("t.me/HikariForksbyZeroErr — help, bugs & feature requests")) },
                                     trailingContent = {
                                         Icon(
                                             Icons.AutoMirrored.Filled.KeyboardArrowRight,
@@ -1247,50 +1247,6 @@ fun SettingsScreen(nav: NavHostController) {
                                     },
                                     modifier = Modifier.clickable {
                                         openTelegram(context)
-                                    }
-                                )
-                                SettingsDivider()
-                                ListItem(
-                                    leadingContent = {
-                                        Icon(
-                                            Icons.Filled.Forum,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary
-                                        )
-                                    },
-                                    headlineContent = { Text(tr("Reddit")) },
-                                    supportingContent = { Text(tr("r/HikariApp — help, discussion & release news")) },
-                                    trailingContent = {
-                                        Icon(
-                                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    },
-                                    modifier = Modifier.clickable {
-                                        openCommunity(context, REDDIT_COMMUNITY_URL)
-                                    }
-                                )
-                                SettingsDivider()
-                                ListItem(
-                                    leadingContent = {
-                                        Icon(
-                                            Icons.Filled.Chat,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary
-                                        )
-                                    },
-                                    headlineContent = { Text(tr("Discord")) },
-                                    supportingContent = { Text(tr("Hikari server — help, discussion & release news")) },
-                                    trailingContent = {
-                                        Icon(
-                                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    },
-                                    modifier = Modifier.clickable {
-                                        openCommunity(context, DISCORD_INVITE_URL)
                                     }
                                 )
                             }
@@ -1541,10 +1497,45 @@ fun SettingsScreen(nav: NavHostController) {
     }
 
     if (showUpdateDialog) {
-        UpdateDialog(
-            context = context,
-            onDismiss = { showUpdateDialog = false },
-            initialStatus = updateStatus,
+        val status = updateStatus
+        val hasUpdate = status?.available == true
+        AlertDialog(
+            onDismissRequest = { showUpdateDialog = false },
+            title = {
+                Text(if (hasUpdate) tr("Update available") else tr("Up to date"))
+            },
+            text = {
+                Text(
+                    if (hasUpdate) {
+                        tr("A new update is available. Open Telegram to get the latest build.")
+                    } else {
+                        tr("You are on the latest version.")
+                    }
+                )
+            },
+            confirmButton = {
+                if (hasUpdate) {
+                    TextButton(
+                        onClick = {
+                            showUpdateDialog = false
+                            openTelegram(context)
+                        }
+                    ) {
+                        Text(tr("Open Telegram"))
+                    }
+                } else {
+                    TextButton(onClick = { showUpdateDialog = false }) {
+                        Text(tr("OK"))
+                    }
+                }
+            },
+            dismissButton = {
+                if (hasUpdate) {
+                    TextButton(onClick = { showUpdateDialog = false }) {
+                        Text(tr("Close"))
+                    }
+                }
+            },
         )
     }
 
@@ -2097,6 +2088,7 @@ private fun RoadmapCard() {
 
 @Composable
 private fun AboutCard() {
+    val context = LocalContext.current
     Column(Modifier.padding(16.dp)) {
         Text(
             tr("About"),
@@ -2105,9 +2097,23 @@ private fun AboutCard() {
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            tr("A universal streaming app built from scratch."),
+            tr("A universal streaming app built from scratch. This fork is maintained by ZEROeRR1, based on the original Hikari by codegeasse1."),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            tr("Original project: github.com/codegeasse1/hikari"),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.clickable {
+                context.startActivity(
+                    Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse("https://github.com/codegeasse1/hikari")
+                    )
+                )
+            }
         )
     }
 }
