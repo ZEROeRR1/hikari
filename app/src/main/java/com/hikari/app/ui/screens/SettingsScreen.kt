@@ -1201,6 +1201,53 @@ fun SettingsScreen(nav: NavHostController) {
                                     }
                                 )
                                 SettingsDivider()
+                                val updatePrefs = remember(context) {
+                                    context.getSharedPreferences(
+                                        "hikari_update_prefs",
+                                        Context.MODE_PRIVATE
+                                    )
+                                }
+                                var launchCheckEnabled by remember {
+                                    mutableStateOf(
+                                        updatePrefs.getBoolean("check_updates_on_launch", true)
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            tr("Check for updates on launch"),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                        Text(
+                                            tr("Automatically check for new builds when opening the app"),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Switch(
+                                        checked = launchCheckEnabled,
+                                        onCheckedChange = { enabled ->
+                                            launchCheckEnabled = enabled
+                                            updatePrefs.edit()
+                                                .putBoolean("check_updates_on_launch", enabled)
+                                                .apply()
+                                        },
+                                        modifier = Modifier.tvToggle(launchCheckEnabled) { enabled ->
+                                            launchCheckEnabled = enabled
+                                            updatePrefs.edit()
+                                                .putBoolean("check_updates_on_launch", enabled)
+                                                .apply()
+                                        },
+                                    )
+                                }
+                                SettingsDivider()
                                 ListItem(
                                     leadingContent = {
                                         Icon(
