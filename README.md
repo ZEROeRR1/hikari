@@ -75,12 +75,13 @@ Nothing is uploaded until you tap Share or Save, and there is a **Clear all logs
 
 ## Installing the app
 
-Signed APK builds for this fork are shared on Telegram and auto-built on the **continuous** release page:
+Signed APK builds for this fork are available on the releases page and Telegram:
 
-- **Telegram (recommended):** <https://t.me/HikariForksbyZeroErr>
-- **Continuous builds:** <https://github.com/ZEROeRR1/hikari/releases/tag/continuous>
+* **Latest release (recommended):** https://github.com/ZEROeRR1/hikari/releases/latest
+* **Telegram:** https://t.me/HikariForksbyZeroErr
+* **Test builds (continuous):** https://github.com/ZEROeRR1/hikari/releases/tag/continuous
 
-Download it on the phone and open it (allow "install unknown apps").
+Download the APK on your phone and open it (allow "Install unknown apps").
 
 *(Looking for the original upstream releases? Visit <https://github.com/codegeasse1/hikari/releases/latest>.)*
 
