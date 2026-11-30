@@ -1,4 +1,4 @@
-# Hikari
+# Hikari (ZEROeRR1 Fork)
 
 **Hikari** (光) — a universal streaming app. One player, every ecosystem:
 
@@ -10,30 +10,53 @@
 
 Modern Material 3 UI, HLS/DASH playback with per-source headers and subtitles, built in pure Kotlin + Compose.
 
+> **Upstream Credit:** Independent community fork of **[Hikari](https://github.com/codegeasse1/hikari)** by **[codegeasse1](https://github.com/codegeasse1)**, maintained by **[ZEROeRR1](https://github.com/ZEROeRR1/hikari)**. All core architecture, player engine, UI, and extension ecosystems belong to the original project.
+
+---
+
+## ✨ What's New in This Fork
+
+- **Multithreaded Downloads** — faster parallel downloading in the built-in downloader.
+- **Better External Downloader Support** — direct integration for **1DM+**, **ADM**, and other download managers.
+- **Smart External Handoff** — adaptive header handling to prevent CDN `429` / `403` errors in external managers.
+- **Default Collection Launch** — open any collection automatically without clicking its tile.
+- **Direct Collection Switching** — jump straight into any other collection when searching or browsing.
+- **Update Check Toggle** — option to disable automatic update checks on launch.
+- **Streaming Services Toggle** — option to turn off streaming services.
+- **Disabled Continuous Logging** — reduced background logging overhead.
+- **Other Tweaks** — native Android overscroll, automated continuous builds, and fork-specific links.
+
+---
+
 ## Support & community
 
-Need help, found a bug, or want to request a feature? Join the **Hikari Telegram group** — the fastest way to reach me and get support:
+### This Fork (ZEROeRR1)
 
+For fork-specific builds, questions, or bug reports:
+
+- **Telegram:** <https://t.me/HikariForksbyZeroErr>
+- **Fork repository:** <https://github.com/ZEROeRR1/hikari>
+
+### Original Upstream Project (Hikari)
+
+Need help with the core app, official extension repos, or want to join the main Hikari community?
+
+- **Upstream GitHub:** <https://github.com/codegeasse1/hikari>
 - **Telegram:** <https://t.me/CodegeasseHikari>
-- Telegram channel: https://t.me/DiscussionHikari
-- Discord: https://discord.gg/h8cDgZGY9p
-- Reddit: https://www.reddit.com/r/HikariApp/
-
-Everyone is welcome — post your questions, bug reports, and feature requests there and I'll help you out.
+- **Telegram channel:** <https://t.me/DiscussionHikari>
+- **Discord:** <https://discord.gg/h8cDgZGY9p>
+- **Reddit:** <https://www.reddit.com/r/HikariApp/>
 
 ### Reporting a bug — no screenshot needed
 
-Hikari records its own logs on the device, so a report can carry the real error
+Hikari can record its own logs on the device, so a report can carry the real error
 text instead of a photo of the screen:
 
 1. Open **Settings → Logs & diagnostics**.
 2. Tap **Share all** (or Share on the one file you were asked for) and send it
    along with your message.
 
-Two rolling app logs and one crash log are kept. A crash log holds the full stack
-trace plus the last 300 log lines before the crash, which is usually enough to
-identify the cause without reproducing it. Nothing is uploaded until you tap
-Share or Save, and there is a **Clear all logs** button on the same page.
+Nothing is uploaded until you tap Share or Save, and there is a **Clear all logs** button on the same page.
 
 ## Screenshots
 
@@ -47,7 +70,7 @@ Share or Save, and there is a **Clear all logs** button on the same page.
 
 <!-- Earlier screenshots, kept (not deleted) in case they are wanted again:
      Home             https://user.uploads.dev/file/4c8cf9302ff9f189a7ae931b817c4e5e.jpg
-     Extensions       https://user.uploads.dev/file/63660b0117b875606e0bd26532f801cc.jpg
+     Extensions       https://user.uploads.dev/file/63660b0117b75606e0bd26532f801cc.jpg
      Extension repo   https://user.uploads.dev/file/3abef8ccd845e097495b8d28e82190da.jpg
      Choose a source  https://user.uploads.dev/file/61555fdf433dbe85a8960677e6279923.jpg
      Player           https://user.uploads.dev/file/fb99309c5e1a41a6048cb602e211c774.jpg
@@ -55,17 +78,20 @@ Share or Save, and there is a **Clear all logs** button on the same page.
 
 ## Installing the app
 
-The latest signed APK is on the **latest release** page:
+Signed APK builds for this fork are shared on Telegram and auto-built on the **continuous** release page:
 
-- **Latest release:** <https://github.com/codegeasse1/hikari/releases/latest>
+- **Telegram (recommended):** <https://t.me/HikariForksbyZeroErr>
+- **Continuous builds:** <https://github.com/ZEROeRR1/hikari/releases/tag/continuous>
 
 Download it on the phone and open it (allow "install unknown apps").
+
+*(Looking for the original upstream releases? Visit <https://github.com/codegeasse1/hikari/releases/latest>.)*
 
 ## Add extensions
 
 ### Official repos — add all sources in one tap
 
-The quickest way to load sources is to add our two official extension repos. Each is a single URL that installs a whole collection of extensions.
+The quickest way to load sources is to add the two official upstream extension repos. Each is a single URL that installs a whole collection of extensions.
 
 **Hikari extensions repo** (native .hiki extensions)
 
@@ -271,7 +297,7 @@ The plugin's providers appear in Home/Search and play like any other source. One
 
 **Vega providers:** Extensions → **Vega repos** → the official repo (`Zenda-Cross/vega-providers`) is already there; open it, then tap **Install** next to a provider (AniKoto, 4KHDHub, Showbox, …). Adding another Vega repo means pasting its `manifest.json` URL (or the short name `vega`) into **Add repository**. Vega providers are scrapers written as CommonJS modules, and Hikari runs them in an embedded engine — details in [`docs/VEGA.md`](docs/VEGA.md).
 
-## Roadmap
+## Roadmap (Upstream)
 
 - **Stage 1 (done):** app core, Material 3 UI, Stremio addons, universal scrapers, Media3 player with headers + subtitles.
 - **Stage 2 (done):** CloudStream `.cs3` plugin loader (native cloudstream3 API compatibility layer: MainAPI, models, factories, nicehttp `app`, M3u8Helper, loadExtractor, WebViewResolver, CloudflareKiller).
@@ -282,8 +308,7 @@ The plugin's providers appear in Home/Search and play like any other source. One
 
 ## Changelog
 
-Every release's notes live in [`CHANGELOG.md`](CHANGELOG.md) and on the
-[releases page](https://github.com/codegeasse1/hikari/releases).
+Every release's notes live in [`CHANGELOG.md`](CHANGELOG.md), on this fork's [releases page](https://github.com/ZEROeRR1/hikari/releases), and on the [upstream releases page](https://github.com/codegeasse1/hikari/releases).
 
 ## Build
 
@@ -293,3 +318,9 @@ Every release's notes live in [`CHANGELOG.md`](CHANGELOG.md) and on the
 # locally:
 gradle assembleDebug
 ```
+
+## Credits & License
+
+- **Original Author:** [codegeasse1](https://github.com/codegeasse1) — creator of [Hikari](https://github.com/codegeasse1/hikari).
+- **Fork Maintainer:** [ZEROeRR1](https://github.com/ZEROeRR1).
+- Distributed under the same license as the upstream repository (see [`LICENSE`](LICENSE)).
