@@ -18,11 +18,12 @@ import java.util.TimeZone
 import java.io.File
 
 object Updater {
-
+    
     const val REPO = "ZEROeRR1/hikari"
-    const val RELEASES_URL = "https://github.com/$REPO/releases/tag/continuous"
-    const val UPDATE_URL = "https://github.com/$REPO/releases/download/continuous/hikari-signed.apk"
+    const val RELEASES_URL = "https://github.com/$REPO/releases/latest"
+    const val UPDATE_URL = "https://github.com/$REPO/releases/latest/download/hikari-signed.apk"
 
+    
     data class UpdateStatus(
         val available: Boolean,
         val currentVersion: String,
