@@ -6,7 +6,7 @@ All notable changes in this fork (**[ZEROeRR1/hikari](https://github.com/ZEROeRR
 
 ---
 
-## Unreleased (continuous build only)
+## 1.1.3-fork
 
 ### Added
 - **Multithreaded Downloads** — parallel multi-connection downloading in the built-in downloader.
