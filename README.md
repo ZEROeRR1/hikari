@@ -24,6 +24,7 @@ Modern Material 3 UI, HLS/DASH playback with per-source headers and subtitles, b
 - **Update Check Toggle** — option to disable automatic update checks on launch.
 - **Streaming Services Toggle** — option to turn off streaming services.
 - **Disabled Continuous Logging** — reduced background logging overhead.
+- **Smart keyboard dismiss** — stay away during scroll and when tapped outside automatically.
 - **Other Tweaks** — native Android overscroll, automated continuous builds, and fork-specific links.
 
 ---
@@ -42,10 +43,6 @@ For fork-specific builds, questions, or bug reports:
 Need help with the core app, official extension repos, or want to join the main Hikari community?
 
 - **Upstream GitHub:** <https://github.com/codegeasse1/hikari>
-- **Telegram:** <https://t.me/CodegeasseHikari>
-- **Telegram channel:** <https://t.me/DiscussionHikari>
-- **Discord:** <https://discord.gg/h8cDgZGY9p>
-- **Reddit:** <https://www.reddit.com/r/HikariApp/>
 
 ### Reporting a bug — no screenshot needed
 
