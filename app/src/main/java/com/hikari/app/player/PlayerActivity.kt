@@ -87,6 +87,9 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
 import androidx.media3.exoplayer.drm.FrameworkMediaDrm
 import androidx.media3.exoplayer.drm.HttpMediaDrmCallback
@@ -470,8 +473,8 @@ class PlayerActivity : ComponentActivity() {
      * higher (the FFmpeg extension does not always report a name): only sheer
      * misery earns a rebuild there.
      */
-    private val SOFT_DECODE_DROP_LIMIT = 240
-    private val UNKNOWN_DECODER_DROP_LIMIT = 600
+    private val SOFT_DECODE_DROP_LIMIT = 100
+    private val UNKNOWN_DECODER_DROP_LIMIT = 300
 
     private fun isSoftwareDecoderName(name: String?): Boolean {
         if (name == null) return false
@@ -1347,13 +1350,10 @@ class PlayerActivity : ComponentActivity() {
      */
     private fun releaseSweepThrottled() {
         val id = liveSessionId ?: return
-        if (!com.hikari.app.data.PerfMode.tvDevice) {
-            StreamsLive.releaseSweep(id)
-            return
-        }
+        val delayMs = if (com.hikari.app.data.PerfMode.tvDevice) 20_000L else 4_000L
         sweepReleaseTask?.let { bufferingWatchdog.removeCallbacks(it) }
         sweepReleaseTask = Runnable { StreamsLive.releaseSweep(liveSessionId) }
-        bufferingWatchdog.postDelayed(sweepReleaseTask!!, 20_000L)
+        bufferingWatchdog.postDelayed(sweepReleaseTask!!, delayMs)
     }
 
     /** True while the activity is in picture-in-picture mode — every overlay
@@ -6364,7 +6364,7 @@ class PlayerActivity : ComponentActivity() {
      */
     private fun effectiveEnhanceEffects(key: String, hdr: Boolean): List<Effect> {
         if (!enhanceIsNatural(key)) return enhanceEffects(key, hdr)
-        return listOf(HslAdjustment.Builder().build())
+        return emptyList()
     }
 
     /** True when the key means "no grading": Natural, or a custom preset with
@@ -15422,8 +15422,13 @@ class PlayerActivity : ComponentActivity() {
                 if (isTd) 90_000 else 60_000,   // minBufferMs — the steady-state bank to keep topped up
                 if (isTd) 180_000 else 150_000, // maxBufferMs — ceiling when the link can outrun playback
                 1_000,    // bufferForPlaybackMs — how little we need to start
-                if (isTd) 8_000 else 2_000,     // bufferForPlaybackAfterRebufferMs — how little to resume
+                if (isTd) 8_000 else 3_000,     // bufferForPlaybackAfterRebufferMs — prevents rapid stutter loops
             )
+            .setBackBuffer(
+                /* backBufferDurationMs = */ 30_000,
+                /* retainBackBufferFromKeyframe = */ true,
+            )
+            .setPrioritizeTimeOverSizeThresholds(true)
             .setTargetBufferBytes(
                 // media3's own byte target defaults to off, so without this a
                 // fast link banks the whole time ceiling: 150 s of a 25 Mbps
@@ -15865,7 +15870,7 @@ class PlayerActivity : ComponentActivity() {
         val mandatoryRef2 = runCatching {
             com.hikari.app.cs3.Cs3MainApiProvider.isRefererMandatory(src.url)
         }.getOrDefault(false)
-        val sourceHeaders = if (isCs3Source) cleanHeaders else when (headerVariant) {
+        val sourceHeaders = if (isCs3Source && headerVariant == 0) cleanHeaders else when (headerVariant) {
             1 -> if (mandatoryRef2) baseHeaders else baseHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
             2 -> if (mandatoryRef2) baseHeaders.filterKeys { it.equals("Referer", ignoreCase = true) || it.equals("User-Agent", ignoreCase = true) } else emptyMap()
             else -> baseHeaders
@@ -15945,7 +15950,17 @@ class PlayerActivity : ComponentActivity() {
         val boostProcessor = VolumeBoostProcessor()
         boostProcessor.gain = if (volumeBoostOn) 2f else 1f
         volumeBoostProcessor = boostProcessor
+        val trackSelector = DefaultTrackSelector(
+            this,
+            AdaptiveTrackSelection.Factory(
+                /* minDurationForQualityIncreaseMs = */ 4_000,
+                /* maxDurationForQualityDecreaseMs = */ 25_000,
+                /* minDurationToRetainAfterDiscardMs = */ 25_000,
+                /* bandwidthFraction = */ 0.75f,
+            ),
+        )
         val player = ExoPlayer.Builder(this)
+            .setTrackSelector(trackSelector)
             .setRenderersFactory(
                 // nextlib's NextRenderersFactory is a drop-in for
                 // DefaultRenderersFactory that ALSO registers FFmpeg software
@@ -15963,6 +15978,7 @@ class PlayerActivity : ComponentActivity() {
                 // forbidden outright, so the same rendition decodes on hardware
                 // instead of stuttering on CPU.
                 BoostRenderersFactory(this, boostProcessor)
+                    .forceEnableMediaCodecAsynchronousQueueing()
                     .setEnableDecoderFallback(!decoderForbidsSoftware())
                     .setExtensionRendererMode(
                         when {
@@ -15976,6 +15992,7 @@ class PlayerActivity : ComponentActivity() {
             // Deep-buffer, stall-resistant buffering policy — Telegram videos
             // get the MTProto-tuned variant (see buildLoadControl).
             .setLoadControl(buildLoadControl(src.url.startsWith("hikari-td:")))
+            .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
             // Hold the CPU + Wi-Fi radio awake for the whole session (including
             // PiP/background audio). A radio that drops into power-save
             // mid-stream is a classic "it randomly stops to buffer" cause on
@@ -16004,6 +16021,7 @@ class PlayerActivity : ComponentActivity() {
             .setSeekBackIncrementMs(10_000)
             .setSeekForwardIncrementMs(10_000)
             .build()
+        player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
         this.player = player
         lastPlayedUrl = src.url
         player.addAnalyticsListener(dropWatcher)
@@ -16098,7 +16116,7 @@ class PlayerActivity : ComponentActivity() {
         // The HDR-safe variant of the preset is handed over because the stream's
         // colour transfer is not known until prepare() has run; onTracksChanged
         // refines it to the exact SDR/HDR effect list a moment later.
-        if (!enhanceUnsupported) {
+        if (!enhanceUnsupported && !enhanceIsNatural(enhancePresetKey)) {
             runCatching {
                 player.setVideoEffects(effectiveEnhanceEffects(enhancePresetKey, hdr = true))
                 videoSinkArmed = true
@@ -19407,7 +19425,7 @@ class PlayerActivity : ComponentActivity() {
             val headerIssue = details.contains("Unexpected char", true) ||
                 (details.contains("IllegalArgumentException", true) &&
                     (details.contains("User-Agent", true) || details.contains("Header", true)))
-            if (!isCs3Failed && (code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS || headerIssue) &&
+            if ((!isCs3Failed || httpStatus == 428) && (code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS || headerIssue) &&
                 headerVariant < 2 && !terminalHostFailure
             ) {
                 headerVariant++
@@ -19425,7 +19443,7 @@ class PlayerActivity : ComponentActivity() {
             // exclusions as the header walk (CS3 verbatim parity), plus
             // loopback (the proxy owns that leg) and non-HTTP rows.
             val failedSrc = sources.getOrNull(currentIndex)
-            if (!isCs3Failed && uaVariant < 1 && !terminalHostFailure && failedSrc != null &&
+            if ((!isCs3Failed || httpStatus == 428) && uaVariant < 1 && !terminalHostFailure && failedSrc != null &&
                 !failedSrc.torrentStream && !failedSrc.local && !isLoopbackHost(failedSrc.url) &&
                 (failedSrc.url.startsWith("http://", ignoreCase = true) ||
                     failedSrc.url.startsWith("https://", ignoreCase = true)) &&
@@ -19462,7 +19480,7 @@ class PlayerActivity : ComponentActivity() {
             // a fresh link before walking the list — exactly like a stale
             // 403 — instead of grinding sibling rows of the same dead file.
             val staleGoneRefresh = httpStatus == 404 || httpStatus == 410
-            if ((httpStatus == 403 || loopback400Refresh || stale5xxRefresh || staleGoneRefresh) &&
+            if ((httpStatus == 403 || httpStatus == 428 || loopback400Refresh || stale5xxRefresh || staleGoneRefresh) &&
                 liveSessionId != null &&
                 signedLinkRefreshes < 2 &&
                 !isLiveSource(sources.getOrNull(currentIndex))
