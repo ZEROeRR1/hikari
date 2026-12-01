@@ -9,21 +9,15 @@ import androidx.core.content.FileProvider
 import com.hikari.app.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import com.hikari.app.HikariApp
 import org.json.JSONArray
-import org.json.JSONObject
-import java.text.SimpleDateFormat
-import java.util.Locale
-import java.util.TimeZone
 import java.io.File
 
 object Updater {
-    
+
     const val REPO = "ZEROeRR1/hikari"
     const val RELEASES_URL = "https://github.com/$REPO/releases/latest"
-    const val UPDATE_URL = "https://github.com/$REPO/releases/latest/download/hikari-signed.apk"
+    const val UPDATE_URL = "https://github.com/$REPO/releases/latest/download/hikari.apk"
 
-    
     data class UpdateStatus(
         val available: Boolean,
         val currentVersion: String,
@@ -44,10 +38,9 @@ object Updater {
         if (Build.SUPPORTED_ABIS.any { it == "arm64-v8a" }) "hikari-arm64-v8a.apk"
         else "hikari-armeabi-v7a.apk"
 
-    /** The newest non-draft, non-prerelease `v*` release (the `continuous` test
-     *  channel is excluded) together with the asset name best suited to this
-     *  device, or null when there is nothing to compare against. */
-    private class Latest(val tag: String, val asset: String?)
+    /** The newest non-draft, non-prerelease `v*` release (excluding `continuous`)
+     *  together with the direct APK download URL best suited to this device. */
+    private class Latest(val tag: String, val apkUrl: String?)
 
     private fun latestRelease(): Latest? =
         try {
@@ -56,32 +49,38 @@ object Updater {
                 mapOf("Accept" to "application/vnd.github+json"),
             ) ?: return null
             val arr = JSONArray(json)
+            val want = preferredAssetName()
             for (i in 0 until arr.length()) {
                 val rel = arr.optJSONObject(i) ?: continue
                 if (rel.optBoolean("draft", false) || rel.optBoolean("prerelease", false)) continue
                 val tag = rel.optString("tag_name").ifBlank { continue }
                 if (tag == "continuous") continue
-                val names = rel.optJSONArray("assets")?.let { a ->
-                    (0 until a.length()).mapNotNull { k ->
-                        a.optJSONObject(k)?.optString("name")?.ifBlank { null }
+
+                val assets = rel.optJSONArray("assets")
+                var abiUrl: String? = null
+                var universalUrl: String? = null
+                var anyApkUrl: String? = null
+
+                if (assets != null) {
+                    for (k in 0 until assets.length()) {
+                        val a = assets.optJSONObject(k) ?: continue
+                        val name = a.optString("name").ifBlank { continue }
+                        val url = a.optString("browser_download_url").ifBlank { continue }
+                        when {
+                            name.equals(want, ignoreCase = true) -> abiUrl = url
+                            name.equals("hikari.apk", ignoreCase = true) -> universalUrl = url
+                            name.endsWith(".apk", ignoreCase = true) && anyApkUrl == null -> anyApkUrl = url
+                        }
                     }
-                }.orEmpty()
-                val want = preferredAssetName()
-                // A release published before the split, or one whose per-ABI
-                // asset failed to upload, still updates — with the universal APK.
-                val asset = when {
-                    want in names -> want
-                    "hikari.apk" in names -> "hikari.apk"
-                    else -> null
                 }
-                return Latest(tag, asset)
+                return Latest(tag, abiUrl ?: universalUrl ?: anyApkUrl)
             }
             null
         } catch (e: Exception) {
             null
         }
 
-    /** Dotted version comparison ("1.0.0-fork.2" vs "1.0.0-fork.1") — is [a] newer than [b]? */
+    /** Dotted version comparison ("1.1.4-fork" vs "1.1.3-fork") — is [a] newer than [b]? */
     private fun isNewer(a: String, b: String): Boolean {
         fun parts(v: String): List<Long> =
             Regex("\\d+").findAll(v.trim().trimStart('v', 'V'))
@@ -97,76 +96,24 @@ object Updater {
         return false
     }
 
-    private fun parseIsoUtcMs(iso: String): Long? {
-        val clean = iso.trim()
-        if (clean.isEmpty()) return null
-        return runCatching {
-            val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
-            fmt.timeZone = TimeZone.getTimeZone("UTC")
-            fmt.parse(clean)?.time
-        }.getOrNull()
-    }
-
-    private fun installedLastUpdateMs(): Long = runCatching {
-        val app = HikariApp.instance
-        app.packageManager.getPackageInfo(app.packageName, 0).lastUpdateTime
-    }.getOrDefault(0L)
-
-    /** Checks the GitHub continuous release for a newer build. */
+    /** Checks the latest manual GitHub release for a newer version. */
     suspend fun checkForUpdate(): UpdateStatus = withContext(Dispatchers.IO) {
         val current = currentVersion()
-        val json = runCatching {
-            Http.getString(
-                "https://api.github.com/repos/$REPO/releases/tags/continuous",
-                mapOf("Accept" to "application/vnd.github+json"),
-            )
-        }.getOrNull() ?: return@withContext UpdateStatus(
+        val latest = latestRelease() ?: return@withContext UpdateStatus(
             available = false,
             currentVersion = current,
             latestVersion = current,
             releasesUrl = RELEASES_URL,
         )
-
-        val rel = runCatching { JSONObject(json) }.getOrNull()
-            ?: return@withContext UpdateStatus(
-                available = false,
-                currentVersion = current,
-                latestVersion = current,
-                releasesUrl = RELEASES_URL,
-            )
-
-        // 1. If the continuous release title or notes contain a version (e.g. 1.0.0-fork.2), compare it.
-        val verRegex = Regex("\\bv?(\\d+\\.\\d+(?:\\.\\d+)?(?:-[A-Za-z0-9.]+)?)\\b")
-        val remoteVer = verRegex.find(rel.optString("name"))?.groupValues?.getOrNull(1)
-            ?: verRegex.find(rel.optString("body"))?.groupValues?.getOrNull(1)
-        if (!remoteVer.isNullOrBlank()) {
-            return@withContext UpdateStatus(
-                available = isNewer(remoteVer, current),
-                currentVersion = current,
-                latestVersion = remoteVer,
-                releasesUrl = RELEASES_URL,
-            )
-        }
-
-        // 2. Fallback: compare the continuous release's latest asset/publish timestamp against install time.
-        var remoteMs = parseIsoUtcMs(rel.optString("published_at")) ?: 0L
-        val assets = rel.optJSONArray("assets")
-        if (assets != null) {
-            for (i in 0 until assets.length()) {
-                val aMs = parseIsoUtcMs(assets.optJSONObject(i)?.optString("updated_at").orEmpty()) ?: 0L
-                if (aMs > remoteMs) remoteMs = aMs
-            }
-        }
-        val installedMs = installedLastUpdateMs()
-        val isNewerBuild = remoteMs > 0L && installedMs > 0L && remoteMs > installedMs + 5L * 60L * 1000L
+        val cleanLatest = latest.tag.trim().trimStart('v', 'V')
         UpdateStatus(
-            available = isNewerBuild,
+            available = isNewer(cleanLatest, current),
             currentVersion = current,
-            latestVersion = if (isNewerBuild) "continuous" else current,
+            latestVersion = cleanLatest,
+            apkUrl = latest.apkUrl ?: UPDATE_URL,
             releasesUrl = RELEASES_URL,
         )
     }
-        
 
     suspend fun download(
         context: Context,
