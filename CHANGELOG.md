@@ -6,9 +6,10 @@ All notable changes in this fork (**[ZEROeRR1/hikari](https://github.com/ZEROeRR
 
 ---
 
-## 1.1.3-fork
+## 1.1.4-fork
 
 ### Added
+- **Smooth streaming** — significantly improved streaming for better experience.
 - **Multithreaded Downloads** — parallel multi-connection downloading in the built-in downloader.
 - **Better External Downloader Support** — direct integration for **1DM+**, **ADM**, and other external download managers with pre-filled filenames.
 - **Smart External Handoff** — adaptive header probe before launching external managers to prevent CDN `429 Too Many Requests` and `403 Forbidden` errors.
