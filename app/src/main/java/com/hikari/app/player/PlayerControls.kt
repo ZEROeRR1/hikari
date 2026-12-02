@@ -26,15 +26,15 @@ enum class PlayerControl(
     OPTIONS("options", "Player settings", "Playback, subtitles and appearance", PlayerControlSlot.TOP_BAR),
     LOCK("lock", "Lock controls", "Hide the controls until you unlock", PlayerControlSlot.TOP_BAR),
     SPEED("speed", "Playback speed", "Cycle through 1x, 1.25x, 1.5x, 2x", PlayerControlSlot.BOTTOM_LEFT),
-    EPISODES("episodes", "Episodes", "Jump to another episode", PlayerControlSlot.BOTTOM_LEFT),
     CHANNELS("channels", "Channels", "Switch to another channel in the same group", PlayerControlSlot.BOTTOM_LEFT),
-    SOURCES("sources", "Servers", "Switch between the servers found", PlayerControlSlot.BOTTOM_LEFT),
     QUALITY("quality", "Quality", "Pick a video track", PlayerControlSlot.BOTTOM_LEFT),
     AUDIO("audio", "Audio track", "Pick an audio track", PlayerControlSlot.BOTTOM_LEFT),
     SUBS("subs", "Subtitles", "Choose or turn off subtitles", PlayerControlSlot.BOTTOM_LEFT),
     ROTATE("rotate", "Rotate", "Rotate the video 90°", PlayerControlSlot.BOTTOM_LEFT),
     SKIP("skip", "Skip intro", "Jump past the opening titles", PlayerControlSlot.BOTTOM_LEFT),
     RESIZE("resize", "Resize video", "Fit, crop or stretch the picture", PlayerControlSlot.BOTTOM_RIGHT),
+    SOURCES("sources", "Servers", "Switch between the servers found", PlayerControlSlot.BOTTOM_RIGHT),
+    EPISODES("episodes", "Episodes", "Jump to another episode", PlayerControlSlot.BOTTOM_RIGHT),
     ENHANCE("enhance", "Enhance", "Switch the video enhance preset", PlayerControlSlot.BOTTOM_RIGHT),
     EXTERNAL("external", "External player", "Play this video in another app", PlayerControlSlot.BOTTOM_RIGHT);
 

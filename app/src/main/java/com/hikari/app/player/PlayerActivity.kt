@@ -2494,6 +2494,93 @@ class PlayerActivity : ComponentActivity() {
     private var badgeQuality: TextView? = null
     private var badgeSource: TextView? = null
 
+    private var endsAtText: TextView? = null
+    private val endsAtHandler = Handler(Looper.getMainLooper())
+    private var endsAtTicker: Runnable? = null
+    private val endsAtFormatter = SimpleDateFormat("h:mm a", Locale.getDefault())
+
+    private fun startEndsAtTicker() {
+        if (endsAtTicker != null) return
+        val task = object : Runnable {
+            override fun run() {
+                updateEndsAtText()
+                endsAtHandler.postDelayed(this, 1000L)
+            }
+        }
+        endsAtTicker = task
+        endsAtHandler.postDelayed(task, 1000L)
+    }
+
+    private fun stopEndsAtTicker() {
+        endsAtTicker?.let { endsAtHandler.removeCallbacks(it) }
+        endsAtTicker = null
+    }
+
+    private fun updateEndsAtText() {
+        val tv = endsAtText ?: return
+        val p = player
+        val dur = p?.duration ?: C.TIME_UNSET
+        val pos = p?.currentPosition ?: 0L
+        if (p == null || dur == C.TIME_UNSET || dur <= 0L) {
+            tv.text = ""
+            tv.visibility = View.GONE
+            return
+        }
+        val speed = p.playbackParameters.speed.takeIf { it > 0f } ?: 1f
+        val remainingMs = ((dur - pos).coerceAtLeast(0L) / speed).toLong()
+        val formatted = endsAtFormatter
+            .format(Date(System.currentTimeMillis() + remainingMs))
+            .lowercase(Locale.getDefault())
+        tv.text = "Ends $formatted"
+        tv.visibility = View.VISIBLE
+    }
+
+    private fun refreshControllerLabels() {
+        val p = player
+        val vFmt = p?.videoFormat
+        qualityBtn?.text = when {
+            vFmt != null && vFmt.height > 0 -> "${vFmt.height}p (Quality)"
+            defaultQualityH > 0 -> "${defaultQualityH}p (Quality)"
+            else -> "Auto (Quality)"
+        }
+
+        val aFmt = p?.audioFormat
+        val aLang = languageOf(aFmt?.language) ?: aFmt?.label?.takeIf { it.isNotBlank() }
+        audioBtn?.text = if (!aLang.isNullOrBlank()) "$aLang (Audio)" else "Audio"
+
+        val subsDisabled = textOff ||
+            (p?.trackSelectionParameters?.disabledTrackTypes?.contains(C.TRACK_TYPE_TEXT) == true)
+        var sText: String? = null
+        if (!subsDisabled && p != null) {
+            for (g in p.currentTracks.groups) {
+                if (g.type != C.TRACK_TYPE_TEXT) continue
+                for (i in 0 until g.length) {
+                    if (g.isTrackSelected(i)) {
+                        val f = g.getTrackFormat(i)
+                        sText = f.language?.takeIf { it.isNotBlank() }?.take(3)
+                            ?.replaceFirstChar { it.uppercase() }
+                            ?: f.label?.takeIf { it.isNotBlank() }
+                        break
+                    }
+                }
+                if (sText != null) break
+            }
+        }
+        subsBtn?.text = if (subsDisabled) {
+            "Subs Off"
+        } else if (!sText.isNullOrBlank()) {
+            "$sText (Subs)"
+        } else {
+            "Subs"
+        }
+
+        val h = vFmt?.height ?: 0
+        if (h > 0) {
+            badgeQuality?.text = qualityBadgeFor(h)
+            badgeQuality?.visibility = View.VISIBLE
+        }
+    }
+
     /** In-app UI scale: when the user turns it on (Settings → App Layout → In-app UI scale)
      *  the whole app stops following the phone's font/display size settings —
      *  including this View-based player, which is outside the Compose tree. */
@@ -2768,6 +2855,13 @@ class PlayerActivity : ComponentActivity() {
         // series — it stays hidden otherwise, so it is never a dead button.
         episodesBtn?.visibility = View.GONE
         episodesBtn?.setOnClickListener { showEpisodesDialog() }
+        endsAtText = runCatching {
+            val id = resources.getIdentifier("ends_at_text", "id", packageName)
+            if (id != 0) findViewById<TextView>(id) else null
+        }.getOrNull()
+        refreshControllerLabels()
+        updateEndsAtText()
+        startEndsAtTicker()
         // Nuvio's Channels pill: only live TV (bridge streams) has a channel
         // group to switch inside — same hidden-until-live rule as Episodes.
         channelsBtn?.visibility = View.GONE
@@ -5979,9 +6073,17 @@ class PlayerActivity : ComponentActivity() {
      * this map only replaces the shipped defaults while the TV skin is active.
      */
     private fun effectiveControlSlot(control: PlayerControl): PlayerControlSlot {
-        if (PlayerSkins.normalize(skin) != PlayerSkins.TV ||
-            !PlayerControlsConfig.isDefault(controlLayout)
-        ) return controlLayout[control] ?: control.defaultSlot
+        if (!PlayerControlsConfig.isDefault(controlLayout)) {
+            return controlLayout[control] ?: control.defaultSlot
+        }
+        if (PlayerSkins.normalize(skin) != PlayerSkins.TV) {
+            return when (control) {
+                PlayerControl.SOURCES,
+                PlayerControl.EPISODES,
+                PlayerControl.RESIZE -> PlayerControlSlot.BOTTOM_RIGHT
+                else -> control.defaultSlot
+            }
+        }
         return when (control) {
             PlayerControl.FAVORITE,
             PlayerControl.DOWNLOAD,
@@ -5990,15 +6092,15 @@ class PlayerActivity : ComponentActivity() {
             PlayerControl.LOCK -> PlayerControlSlot.TOP_BAR
 
             PlayerControl.SPEED,
-            PlayerControl.EPISODES,
             PlayerControl.CHANNELS,
-            PlayerControl.SOURCES,
             PlayerControl.QUALITY,
             PlayerControl.AUDIO,
             PlayerControl.SUBS,
             PlayerControl.ROTATE,
             PlayerControl.SKIP -> PlayerControlSlot.BOTTOM_LEFT
 
+            PlayerControl.SOURCES,
+            PlayerControl.EPISODES,
             PlayerControl.ENHANCE,
             PlayerControl.EXTERNAL,
             PlayerControl.RESIZE -> PlayerControlSlot.BOTTOM_RIGHT
@@ -19058,6 +19160,8 @@ class PlayerActivity : ComponentActivity() {
             if (noSubsRetry) return
             val textApplied = applyStickyPicks(C.TRACK_TYPE_TEXT)
             selectFirstTextTrack(player ?: return, tracks, textApplied)
+            refreshControllerLabels()
+            updateEndsAtText()
         }
 
         override fun onRenderedFirstFrame() {
@@ -21408,6 +21512,7 @@ class PlayerActivity : ComponentActivity() {
         flushWatchSeconds()
         stopStatsTicker()
         stopCodecTicker()
+        stopEndsAtTicker()
         unlockHideTask?.let { unlockHandler.removeCallbacks(it) }
         unlockHideTask = null
         liveStreamsJob?.cancel()
