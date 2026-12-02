@@ -275,6 +275,15 @@
           android:layout_marginEnd="8dp" />
     </LinearLayout>
 
+    <TextView
+        android:id="@+id/ends_at_text"
+        style="@style/HikariTime"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center_horizontal"
+        android:layout_marginTop="2dp"
+        android:visibility="gone" />
+
     <!-- Unified centered Quality | Audio | Subs capsule directly below the seek bar -->
     <LinearLayout
         android:layout_width="match_parent"
