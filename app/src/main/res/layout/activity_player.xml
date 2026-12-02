@@ -15,6 +15,13 @@
         app:pause_icon="@drawable/hikari_pause"
         app:show_buffering="when_playing" />
 
+    <!-- Title-card loading cover (Nuvio/Stremio style): the title's backdrop
+         with its name breathing in and out, shown from the instant the player
+         opens until the first server paints its first frame. It replaces both
+         the old source-sheet spinner and the player's own buffering spinner, so
+         tapping Play reads as one continuous "finding your server" screen.
+         Sits directly above the PlayerView so it covers the video surface; the
+         error panel and lock button are declared after it and stay on top. -->
     <FrameLayout
         android:id="@+id/loading_banner"
         android:layout_width="match_parent"
@@ -36,6 +43,10 @@
             android:layout_height="match_parent"
             android:background="@drawable/player_banner_scrim" />
 
+        <!-- SPOTLIGHT style only: the accent bloom behind the title (see
+             player_banner_glow). GONE for every other loading style — and also
+             shown for the "Accent glow" loading EFFECT, which is the same pool
+             of light on a style that does not draw one itself. -->
         <View
             android:id="@+id/loading_glow"
             android:layout_width="520dp"
@@ -44,6 +55,20 @@
             android:background="@drawable/player_banner_glow"
             android:visibility="gone" />
 
+        <!-- Loading cover EFFECT "Aura ring" (Settings → App Layout → Loading
+             screen → Effect). It hangs on the SCREEN's own edge rather than
+             around the title card: the ring IS the loading screen's frame lit up,
+             so it belongs out at the phone's border (the ring and the gallery
+             frame both sat too far inside — see the 8dp/18dp pair in the detail
+             screen's own cover, which draws the identical picture).
+
+             The colour is chosen in Settings (Aura ring colour) and handed over
+             as an ARGB extra; PlayerActivity draws the ring itself from that
+             colour (auraRingDrawable), so the two screens match exactly. The
+             drawable here is only the fallback for when no colour was passed.
+
+             PlayerActivity animates its ALPHA only — the ring is a border around
+             the screen, so scaling it would pull it off the edge. -->
         <View
             android:id="@+id/loading_effect_ring"
             android:layout_width="match_parent"
@@ -52,6 +77,9 @@
             android:background="@drawable/player_banner_effect_ring"
             android:visibility="gone" />
 
+        <!-- The title block. (It used to be wrapped by a frame that owned the
+             aura ring; the ring moved out to the screen's edge, so this is just
+             the card's centred slot now.) -->
         <FrameLayout
             android:id="@+id/loading_ring_frame"
             android:layout_width="wrap_content"
@@ -68,6 +96,9 @@
                 android:paddingStart="28dp"
                 android:paddingEnd="28dp">
 
+                <!-- POSTER style only: the title's own poster on a glass card, so a
+                     portrait poster is shown whole rather than cropped into a
+                     backdrop. GONE for the other styles. -->
                 <ImageView
                     android:id="@+id/loading_card_poster"
                     android:layout_width="128dp"
@@ -77,6 +108,16 @@
                     android:scaleType="centerCrop"
                     android:visibility="gone" />
 
+                <!-- The title's own WORDMARK, drawn instead of @id/loading_title
+                     when the title has one (Settings → App Layout → Loading
+                     screen → Title logo). GONE for every title without one, and
+                     then the text title below is drawn as it always was — the two
+                     occupy the same slot, never both. Its width is set in code
+                     from the loading-logo size setting; adjustViewBounds keeps
+                     the height the art's own, so nothing is cropped or squashed.
+                     It lives inside this LinearLayout on purpose: the breathing
+                     animation scales the whole box, so the wordmark grows and
+                     shrinks exactly like the text title did. -->
                 <ImageView
                     android:id="@+id/loading_logo"
                     android:layout_width="match_parent"
@@ -152,6 +193,12 @@
                 android:textSize="13sp" />
         </LinearLayout>
 
+        <!-- Loading EFFECT "Sheen" and "Gallery frame" (Settings → App Layout →
+             Loading screen → Effect). Both cover the whole card and are drawn
+             LAST, so the light sweeps over everything the style drew and the
+             frame sits on top of it, exactly as they do on the detail screen's
+             cover. GONE unless that treatment is chosen, and either/both can be
+             shown at once. -->
         <View
             android:id="@+id/loading_effect_sheen"
             android:layout_width="match_parent"
@@ -159,6 +206,10 @@
             android:background="@drawable/player_banner_effect_sheen"
             android:visibility="gone" />
 
+        <!-- Inset so it sits just inside the aura ring's own path (8dp) when
+             both treatments are chosen, and close to the phone's border on its
+             own — the two rings are one nested pair, not two rings fighting for
+             the same line. -->
         <View
             android:id="@+id/loading_effect_frame"
             android:layout_width="match_parent"
@@ -168,6 +219,10 @@
             android:visibility="gone" />
     </FrameLayout>
 
+    <!-- Spinner-only cover: the same "finding your server" moment as the title
+         card above, for users who turn the banner off in Settings. Just the
+         round progress indicator on black, so the player opens immediately
+         without the artwork/name animation. -->
     <FrameLayout
         android:id="@+id/loading_spinner"
         android:layout_width="match_parent"
@@ -205,6 +260,8 @@
         </LinearLayout>
     </FrameLayout>
 
+    <!-- Double-tap seek feedback (YouTube/mpv style): flash of a large
+         rewind/forward arrow + the amount next to it. -->
     <LinearLayout
         android:id="@+id/seek_feedback"
         android:layout_width="wrap_content"
@@ -241,6 +298,10 @@
             android:layout_marginTop="2dp" />
     </LinearLayout>
 
+    <!-- Press-and-hold speed badge: a small pill at the top-center of the
+         video (reference 2x pill), just inside the top edge. Shown only
+         while the hold-to-fast gesture is active, hidden the moment the
+         finger lifts. Driven by PlayerActivity (holdSpeedBadge). -->
     <LinearLayout
         android:id="@+id/hold_speed_badge"
         android:layout_width="wrap_content"
@@ -274,6 +335,13 @@
             android:textColor="#FFFFFF" />
     </LinearLayout>
 
+    <!-- Brightness / volume gesture HUD: two vertical glass sliders that fade in
+         while the finger drags up/down. The left half of the video controls
+         brightness, the right half controls volume (swipe up = increase).
+         The sliders start INVISIBLE rather than GONE so their tracks are
+         measured once at startup (a GONE view has no height until the first
+         drag, which would make the very first update a no-op), and the root is
+         non-clickable so these views never intercept the player's touches. -->
     <FrameLayout
         android:id="@+id/gesture_hud"
         android:layout_width="match_parent"
@@ -398,17 +466,24 @@
         </LinearLayout>
     </FrameLayout>
 
-    <!-- Unlock button aligned with top-left Lock button -->
+    <!-- Shown when controls are locked: the only way back to the controls, and
+         deliberately SMALL and out of the way, sitting exactly where the lock
+         button itself sits in the controller's top bar (same top-right corner,
+         offsets chosen so the two icons' centres line up, so tapping the same
+         spot unlocks). An earlier build put a big 64dp padlock dead centre,
+         which sat on top of the picture for the whole film — watching a locked
+         movie was ruined by the button itself. Brightness/volume swipes and
+         playback keep working while locked; this icon is the only thing drawn. -->
     <ImageButton
         android:id="@+id/unlock_btn"
-        android:layout_width="36dp"
-        android:layout_height="36dp"
-        android:layout_gravity="top|start"
-        android:layout_marginTop="10dp"
-        android:layout_marginStart="52dp"
+        android:layout_width="30dp"
+        android:layout_height="30dp"
+        android:layout_gravity="top|end"
+        android:layout_marginTop="5dp"
+        android:layout_marginEnd="4dp"
         android:src="@drawable/ic_unlock"
         android:tint="#FFFFFF"
-        android:background="@drawable/webui_glass_circle"
+        android:background="@drawable/circle_glass_ripple"
         android:scaleType="centerInside"
         android:padding="6dp"
         android:contentDescription="@string/cd_lock_controls"
