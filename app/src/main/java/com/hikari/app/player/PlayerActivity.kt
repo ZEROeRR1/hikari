@@ -2535,6 +2535,21 @@ class PlayerActivity : ComponentActivity() {
         tv.visibility = View.VISIBLE
     }
 
+    private fun applyWebMatchGlassSurfaces() {
+        findViewById<View>(R.id.player_top_bar)?.background =
+            ContextCompat.getDrawable(this, R.drawable.web_ui_scrim_top)
+        exoView("exo_bottom_bar")?.background =
+            ContextCompat.getDrawable(this, R.drawable.web_ui_scrim_bottom)
+        findViewById<View>(R.id.player_right_actions)?.background =
+            ContextCompat.getDrawable(this, R.drawable.web_ui_glass_rail)
+        findViewById<View>(R.id.player_pill_scroll)?.background =
+            ContextCompat.getDrawable(this, R.drawable.web_ui_glass_pill)
+        exoView("exo_play_pause")?.background =
+            ContextCompat.getDrawable(this, R.drawable.web_ui_play_glow)
+        findViewById<TextView>(R.id.badge_quality)?.background =
+            ContextCompat.getDrawable(this, R.drawable.web_ui_green_pill)
+    }
+
     private fun refreshControllerLabels() {
         val p = player
         val vFmt = p?.videoFormat
@@ -2576,7 +2591,7 @@ class PlayerActivity : ComponentActivity() {
 
         val h = vFmt?.height ?: 0
         if (h > 0) {
-            badgeQuality?.text = qualityBadgeFor(h)
+            badgeQuality?.text = "${h}p"
             badgeQuality?.visibility = View.VISIBLE
         }
     }
@@ -2859,6 +2874,7 @@ class PlayerActivity : ComponentActivity() {
             val id = resources.getIdentifier("ends_at_text", "id", packageName)
             if (id != 0) findViewById<TextView>(id) else null
         }.getOrNull()
+        applyWebMatchGlassSurfaces()
         refreshControllerLabels()
         updateEndsAtText()
         startEndsAtTicker()
@@ -6073,17 +6089,9 @@ class PlayerActivity : ComponentActivity() {
      * this map only replaces the shipped defaults while the TV skin is active.
      */
     private fun effectiveControlSlot(control: PlayerControl): PlayerControlSlot {
-        if (!PlayerControlsConfig.isDefault(controlLayout)) {
-            return controlLayout[control] ?: control.defaultSlot
-        }
-        if (PlayerSkins.normalize(skin) != PlayerSkins.TV) {
-            return when (control) {
-                PlayerControl.SOURCES,
-                PlayerControl.EPISODES,
-                PlayerControl.RESIZE -> PlayerControlSlot.BOTTOM_RIGHT
-                else -> control.defaultSlot
-            }
-        }
+        if (PlayerSkins.normalize(skin) != PlayerSkins.TV ||
+            !PlayerControlsConfig.isDefault(controlLayout)
+        ) return controlLayout[control] ?: control.defaultSlot
         return when (control) {
             PlayerControl.FAVORITE,
             PlayerControl.DOWNLOAD,
@@ -6092,15 +6100,15 @@ class PlayerActivity : ComponentActivity() {
             PlayerControl.LOCK -> PlayerControlSlot.TOP_BAR
 
             PlayerControl.SPEED,
+            PlayerControl.EPISODES,
             PlayerControl.CHANNELS,
+            PlayerControl.SOURCES,
             PlayerControl.QUALITY,
             PlayerControl.AUDIO,
             PlayerControl.SUBS,
             PlayerControl.ROTATE,
             PlayerControl.SKIP -> PlayerControlSlot.BOTTOM_LEFT
 
-            PlayerControl.SOURCES,
-            PlayerControl.EPISODES,
             PlayerControl.ENHANCE,
             PlayerControl.EXTERNAL,
             PlayerControl.RESIZE -> PlayerControlSlot.BOTTOM_RIGHT
