@@ -44,9 +44,6 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    # A build that stalls (a Maven download that never lands) used to sit on
-    # the runner for half an hour with no output. The per-attempt timeout in
-    # the build step handles the common case; this is the backstop.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -56,16 +53,6 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      # ---- Android SDK licenses ----
-      # This step used to run `sdkmanager --licenses` and then `sdkmanager "platforms;..."`
-      # with no time limit. When dl.google.com stalled, sdkmanager sat there for 15+ minutes
-      # (the normal time is ~10 seconds) and held the whole build. Now:
-      #   1. the licenses are accepted by writing the license files directly (no network,
-      #      no sdkmanager, takes a fraction of a second),
-      #   2. the platforms / build-tools are only installed if the runner image does not
-      #      already have them (the GitHub image normally does),
-      #   3. every sdkmanager call has a hard time limit, and the whole step is capped at
-      #      5 minutes and can never fail the build (Gradle can fetch what it needs itself).
       - name: Accept Android SDK licenses
         timeout-minutes: 5
         continue-on-error: true
@@ -118,11 +105,7 @@ jobs:
         continue-on-error: true
         with:
           gradle-version: "8.11.1"
-          # The GitHub cache service occasionally has outages that make the
-          # restore/save steps exit 1 and kill the whole build before gradle
-          # even runs. Disabling the cache costs a couple of minutes of
-          # dependency re-downloads but makes builds deterministic.
-          cache-disabled: true
+          cache-read-only: false
 
       - name: Gradle fallback (when setup-gradle is flaky)
         if: always()
@@ -144,12 +127,12 @@ jobs:
               gradle --version | head -n 5 || true
             fi
           fi
-          echo "==== network diagnostics ===="
-          for u in https://services.gradle.org/distributions/ https://github.com https://api.github.com https://dl.google.com; do
-            echo -n "$u -> "
-            curl -s -o /dev/null -w "%{http_code}" --max-time 15 "$u" || echo "FAIL"
-            echo ""
-          done || true
+
+      - name: Cache sherpa-onnx AAR
+        uses: actions/cache@v4
+        with:
+          path: app/libs/sherpa-onnx.aar
+          key: sherpa-onnx-v1.13.8
 
       - name: Fetch sherpa-onnx AAR (AI Dub TTS engine)
         run: |
@@ -174,11 +157,6 @@ jobs:
             exit 1
           fi
 
-      # ---- Dub audio check: the sherpa-onnx AAR must carry the classes the Dub code uses ----
-      # The neural voice (Pocket TTS / Kokoro / Piper) is called directly by the Dub code, so a
-      # sherpa-onnx build that lacks them would fail Gradle after minutes with a long pile of
-      # errors. This fails in a second and says what is missing. The speaker scan and the
-      # subtitle-from-voice classes are reached by name, so for those it is only a warning.
       - name: Check the sherpa-onnx AAR has the Dub classes
         run: |
           set -e
@@ -200,7 +178,7 @@ jobs:
           if [ "$bad" -ne 0 ]; then exit 1; fi
           echo "sherpa-onnx AAR has the Dub classes."
 
-      - name: Build APKs (debug + release)
+      - name: Build APKs (release)
         env:
           GIT_SHA: ${{ github.sha }}
           SIGNING_STORE_PATH: ${{ env.SIGNING_STORE_PATH }}
@@ -208,21 +186,6 @@ jobs:
           SIGNING_KEY_ALIAS: ${{ secrets.ALIAS }}
           SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          # Maven Central / JitPack occasionally rate-limit (HTTP 429) or stall cold
-          # dependency downloads. The whole build is retried a few times.
-          #
-          # A stalled build used to be noticed only when the 25-minute per-attempt timeout
-          # fired - twice in a row that is 50 of the job's 60 minutes gone for nothing.
-          # Also, `timeout` stopped only the `gradle` launcher and could leave the Gradle
-          # JVM (and the Kotlin compile daemon) running in the background, still holding
-          # the dependency locks, so the next attempt stalled behind it.
-          # Now:
-          #   - Gradle runs in its own process group, so one kill stops all of it,
-          #   - a watchdog stops an attempt whose log has not grown for STALL seconds
-          #     (a real compile never goes silent that long), or that passes MAX seconds,
-          #   - leftover Gradle / Kotlin daemons are killed before the next attempt.
-          # `set +e` is load-bearing: this step's shell runs with `-e`, and a failing
-          # command would abort the script before the retry and before the error dump below.
           set +e
           MAX=1500
           STALL=720
@@ -239,7 +202,7 @@ jobs:
 
           run_gradle() {
             : > gradle-build.log
-            setsid gradle assembleRelease --no-daemon --stacktrace --console=plain \
+            setsid gradle assembleRelease --stacktrace --console=plain \
               -Dorg.gradle.internal.http.connectionTimeout=30000 \
               -Dorg.gradle.internal.http.socketTimeout=60000 \
               -Dorg.gradle.internal.repository.max.tentatives=5 \
@@ -297,78 +260,6 @@ jobs:
           fi
           exit $code
 
-      # Unit tests run AFTER the APK build on purpose: by now every
-      # dependency the module needs is downloaded and warm, so this step
-      # only ever fetches the tiny junit jar fresh — the cold-start 429s
-      # that used to fail it cannot happen here. A test failure still fails
-      # the job before any APK is collected or published (later steps only
-      # run on success, except the always-on log upload).
-      - name: Run unit tests
-        if: false
-        run: |
-          # Results are reported as workflow annotations (::notice:: /
-          # ::error::), so a failure carries its own diagnostics even when
-          # the full log cannot be downloaded.
-          attempt=0
-          ok=0
-          while [ "$attempt" -lt 3 ]; do
-            attempt=$((attempt+1))
-            echo "==== unit tests, attempt $attempt/3 ===="
-            if gradle :app:testDebugUnitTest --no-daemon --console=plain \
-              -Dorg.gradle.internal.http.connectionTimeout=30000 \
-              -Dorg.gradle.internal.http.socketTimeout=60000 \
-              > "gradle-test-$attempt.log" 2>&1; then
-              ok=1
-              break
-            fi
-            echo "attempt $attempt exited $?"
-            tail -n 30 "gradle-test-$attempt.log" || true
-            sleep 60
-          done
-          python3 - <<'PYEOF'
-          import glob
-          import xml.etree.ElementTree as ET
-          files = sorted(glob.glob('app/build/test-results/testDebugUnitTest/*.xml'))
-          if not files:
-              print('::error::No test-result XMLs were produced by the test task.')
-          else:
-              total = fails = errs = skipped = 0
-              bad = []
-              for fp in files:
-                  try:
-                      r = ET.parse(fp).getroot()
-                  except Exception as ex:
-                      print('::error::Could not parse %s: %s' % (fp, str(ex)[:200]))
-                      continue
-                  total += int(r.get('tests', 0))
-                  fails += int(r.get('failures', 0))
-                  errs += int(r.get('errors', 0))
-                  skipped += int(r.get('skipped', 0))
-                  for tc in r.iter('testcase'):
-                      for res in list(tc):
-                          if res.tag in ('failure', 'error'):
-                              txt = res.get('message') or (res.text or '')
-                              bad.append('%s.%s: %s' % (
-                                  tc.get('classname', '?'), tc.get('name', '?'), txt[:1500]))
-              print('::notice::Unit tests: %d tests, %d failures, %d errors, %d skipped (%d classes)' % (
-                  total, fails, errs, skipped, len(files)))
-              for m in bad[:10]:
-                  print('::error::' + m.replace('\r', '').replace('\n', '%0A'))
-          PYEOF
-          if [ "$ok" -ne 1 ]; then
-            # No XMLs (compile/config error) or all attempts flaked: attach
-            # the Gradle tail so the cause is visible in the annotations.
-            tail -n 60 "gradle-test-$attempt.log" 2>/dev/null | tr '\n' '|' | cut -c1-8000 | sed 's/^/::error::gradle: /' || true
-            exit 1
-          fi
-
-      # ---- Split APKs: work out which files this build produced ----
-      # The release build now emits one APK per phone processor
-      # (`-armeabi-v7a-` = 32-bit arm, `-arm64-v8a-` = 64-bit arm) plus a
-      # universal one carrying both, so the file names depend on the split
-      # filter. This step resolves them once (into $GITHUB_ENV, so every step
-      # below can use them) and dumps the build's own output-metadata.json into
-      # the log, which is where the version code of each APK is recorded.
       - name: Collect release APKs
         run: |
           OUT=app/build/outputs/apk/release
@@ -376,13 +267,9 @@ jobs:
           ls -la "$OUT"
           echo "==== release output-metadata.json ===="
           cat "$OUT/output-metadata.json" 2>/dev/null || echo "(no output-metadata.json)"
-          echo "==== debug output files ===="
-          ls -la app/build/outputs/apk/debug 2>/dev/null || true
           APK_ARM64=$(ls "$OUT" 2>/dev/null | grep -E 'arm64-v8a.*\.apk$' | head -n1 || true)
           APK_ARM32=$(ls "$OUT" 2>/dev/null | grep -E 'armeabi-v7a.*\.apk$' | head -n1 || true)
           APK_UNIVERSAL=$(ls "$OUT" 2>/dev/null | grep -E 'universal.*\.apk$' | head -n1 || true)
-          # Some AGP versions name the universal APK plainly app-release.apk;
-          # accept that too so this step can never be what breaks a release.
           if [ -z "$APK_UNIVERSAL" ] && [ -f "$OUT/app-release.apk" ]; then
             APK_UNIVERSAL=app-release.apk
           fi
@@ -399,8 +286,6 @@ jobs:
             echo "::error::Release APK is missing - signing was not configured. Check the SIGNING_KEY / ALIAS / KEY_STORE_PASSWORD / KEY_PASSWORD secrets, and that the ABI splits still produce a universal APK."
             exit 1
           fi
-          # One APK per processor type plus the universal one, each plausibly
-          # sized (a split whose signing was skipped would come out near-empty).
           for f in "$APK_ARM64" "$APK_ARM32" "$APK_UNIVERSAL"; do
             if [ -z "$f" ]; then
               echo "::error::A release APK is missing - expected one per ABI plus a universal APK."
@@ -430,20 +315,9 @@ jobs:
         with:
           name: hikari-apk
           path: |
-            app/build/outputs/apk/debug/*.apk
             app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
-      # ---- TEST CHANNELS: updated on every push to main ----
-      # The build branch gets all three APKs (universal, arm64-v8a, armeabi-v7a), each one
-      # on its own. GitHub refuses any single file over 100 MiB, and the universal APK
-      # (both processors in one file) can pass that, which used to make this step skip the
-      # WHOLE push, so even the small arm64 / arm32 APKs never reached the branch. Now each
-      # file is checked on its own: the ones under the limit are pushed, one that is too big
-      # is skipped with a warning (it is still on the `continuous` release, which has no
-      # such limit, and in the run's artifacts).
-      # The branch is built in a fresh empty folder so it only ever contains the APKs
-      # (the old way committed from the checked-out source tree).
       - name: Publish test APKs to build branch
         if: github.ref == 'refs/heads/main'
         continue-on-error: true
@@ -451,7 +325,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           OUT="$PWD/app/build/outputs/apk/release"
-          LIMIT=104000000   # just under GitHub's 100 MiB (104,857,600 B) per-file limit
+          LIMIT=104000000
           STAGE="$RUNNER_TEMP/build-branch"
           rm -rf "$STAGE" && mkdir -p "$STAGE"
           COUNT=0
@@ -523,11 +397,6 @@ jobs:
               --notes "$REL_NOTES" || true
           fi
 
-      # ---- MAIN RELEASE: manual only, and only with the typed confirmation ----
-      # A main release is the build every user gets offered, so it never happens
-      # as a side effect of a push, and an accidental dispatch cannot trigger it:
-      # both the `release` checkbox and the typed `confirm_release` gate must be
-      # present. See the header of this file.
       - name: Refuse unconfirmed main release
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.release == 'true' && github.event.inputs.confirm_release != 'CONFIRM-RELEASE'
         run: |
@@ -541,14 +410,8 @@ jobs:
           VERSION="${{ github.event.inputs.version }}"
           TAG="v${VERSION:-0.1.0}"
           cp "app/build/outputs/apk/release/$APK_UNIVERSAL" hikari.apk
-          # Each release carries all three builds: the universal APK under the
-          # name every existing link and the in-app updater already use, plus
-          # the two processor-specific ones so a user can download the smaller
-          # file that matches their phone.
           cp "app/build/outputs/apk/release/$APK_ARM64" hikari-arm64-v8a.apk
           cp "app/build/outputs/apk/release/$APK_ARM32" hikari-armeabi-v7a.apk
-          # The release body is that version's own CHANGELOG.md section, so the
-          # releases page and the changelog can never drift apart.
           NOTES=""
           if [ -f CHANGELOG.md ]; then
             NOTES=$(awk -v v="$VERSION" '$0 == "## " v {p=1; next} /^## / {p=0} p' CHANGELOG.md | sed -e 's/[[:space:]]*$//' | cat -s)
@@ -570,10 +433,6 @@ jobs:
               --title "Hikari $VERSION" \
               --notes "$NOTES" || true
           fi
-          # Give each file a readable name on the releases page. GitHub shows an
-          # asset's `label` INSTEAD of its file name, so "hikari.apk" reads as
-          # "Hikari Android & TV Universal" while the download URL keeps the
-          # file name the in-app updater and every existing link already use.
           REL_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .id 2>/dev/null || true)
           if [ -n "$REL_ID" ]; then
             for spec in \
