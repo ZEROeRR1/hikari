@@ -2523,7 +2523,7 @@ class PlayerActivity : ComponentActivity() {
         val pos = p?.currentPosition ?: 0L
         if (p == null || dur == C.TIME_UNSET || dur <= 0L) {
             tv.text = ""
-            tv.visibility = View.GONE
+            tv.visibility = View.INVISIBLE
             return
         }
         val speed = p.playbackParameters.speed.takeIf { it > 0f } ?: 1f
@@ -2535,22 +2535,28 @@ class PlayerActivity : ComponentActivity() {
         tv.visibility = View.VISIBLE
     }
 
-    private fun applyWebMatchGlassSurfaces() {
+    private fun applyWebUiLook() {
         findViewById<View>(R.id.player_top_bar)?.background =
-            ContextCompat.getDrawable(this, R.drawable.web_ui_scrim_top)
+            ContextCompat.getDrawable(this, R.drawable.webui_top_scrim)
         exoView("exo_bottom_bar")?.background =
-            ContextCompat.getDrawable(this, R.drawable.web_ui_scrim_bottom)
+            ContextCompat.getDrawable(this, R.drawable.webui_bottom_scrim)
         findViewById<View>(R.id.player_right_actions)?.background =
-            ContextCompat.getDrawable(this, R.drawable.web_ui_glass_rail)
+            ContextCompat.getDrawable(this, R.drawable.webui_glass_rail)
         findViewById<View>(R.id.player_pill_scroll)?.background =
-            ContextCompat.getDrawable(this, R.drawable.web_ui_glass_pill)
-        exoView("exo_play_pause")?.background =
-            ContextCompat.getDrawable(this, R.drawable.web_ui_play_glow)
+            ContextCompat.getDrawable(this, R.drawable.webui_glass_pill)
+        exoView("exo_play_pause")?.apply {
+            background = ContextCompat.getDrawable(this@PlayerActivity, R.drawable.webui_play_glow)
+            if (this is ImageButton) {
+                imageTintList = ColorStateList.valueOf(android.graphics.Color.WHITE)
+            }
+        }
+        (exoView("exo_progress") as? androidx.media3.ui.DefaultTimeBar)
+            ?.setPlayedColor(0xFF46BE56.toInt())
         findViewById<TextView>(R.id.badge_quality)?.background =
-            ContextCompat.getDrawable(this, R.drawable.web_ui_green_pill)
+            ContextCompat.getDrawable(this, R.drawable.webui_green_badge)
     }
 
-    private fun refreshControllerLabels() {
+    private fun refreshWebUiLabels() {
         val p = player
         val vFmt = p?.videoFormat
         qualityBtn?.text = when {
@@ -2592,6 +2598,7 @@ class PlayerActivity : ComponentActivity() {
         val h = vFmt?.height ?: 0
         if (h > 0) {
             badgeQuality?.text = "${h}p"
+            badgeQuality?.setTextColor(0xFF66DC77.toInt())
             badgeQuality?.visibility = View.VISIBLE
         }
     }
@@ -2874,8 +2881,8 @@ class PlayerActivity : ComponentActivity() {
             val id = resources.getIdentifier("ends_at_text", "id", packageName)
             if (id != 0) findViewById<TextView>(id) else null
         }.getOrNull()
-        applyWebMatchGlassSurfaces()
-        refreshControllerLabels()
+        applyWebUiLook()
+        refreshWebUiLabels()
         updateEndsAtText()
         startEndsAtTicker()
         // Nuvio's Channels pill: only live TV (bridge streams) has a channel
@@ -5526,6 +5533,8 @@ class PlayerActivity : ComponentActivity() {
      * pieces on top of the skin (accent has to win over the skin's own fills).
      */
     private fun applyPlayerSkin() {
+        applyWebUiLook()
+        if (true) return
         val spec = PlayerSkins.spec(skin)
         val d = resources.displayMetrics.density
         fun dp(v: Int): Int = (v * d).roundToInt()
@@ -6022,6 +6031,8 @@ class PlayerActivity : ComponentActivity() {
      * says — the setting can never resurrect a dead button.
      */
     private fun applyControlLayout() {
+        applyWebUiLook()
+        if (true) return
         val top = findViewById<ViewGroup>(R.id.player_top_actions) ?: return
         val left = findViewById<ViewGroup>(R.id.player_pills) ?: return
         val right = findViewById<ViewGroup>(R.id.player_right_actions) ?: return
@@ -19168,7 +19179,7 @@ class PlayerActivity : ComponentActivity() {
             if (noSubsRetry) return
             val textApplied = applyStickyPicks(C.TRACK_TYPE_TEXT)
             selectFirstTextTrack(player ?: return, tracks, textApplied)
-            refreshControllerLabels()
+            refreshWebUiLabels()
             updateEndsAtText()
         }
 
