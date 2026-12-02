@@ -401,14 +401,14 @@
     <!-- Unlock button aligned with top-left Lock button -->
     <ImageButton
         android:id="@+id/unlock_btn"
-        android:layout_width="30dp"
-        android:layout_height="30dp"
+        android:layout_width="36dp"
+        android:layout_height="36dp"
         android:layout_gravity="top|start"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="10dp"
         android:layout_marginStart="52dp"
         android:src="@drawable/ic_unlock"
         android:tint="#FFFFFF"
-        android:background="@drawable/circle_glass_ripple"
+        android:background="@drawable/webui_glass_circle"
         android:scaleType="centerInside"
         android:padding="6dp"
         android:contentDescription="@string/cd_lock_controls"

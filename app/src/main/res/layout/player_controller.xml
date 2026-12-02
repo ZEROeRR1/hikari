@@ -5,20 +5,20 @@
   <View android:id="@id/exo_controls_background"
       android:layout_width="0dp"
       android:layout_height="0dp"
-      android:background="#20000000"/>
+      android:background="#1A000000"/>
 
-  <!-- Top bar: Back + Lock on the left, Title + Subtitle in the middle, Green badge + Settings on the right -->
+  <!-- 1. TOP OVERLAY BAR -->
   <LinearLayout
       android:id="@+id/player_top_bar"
       android:layout_width="match_parent"
       android:layout_height="wrap_content"
       android:layout_gravity="top"
       android:orientation="vertical"
-      android:background="@drawable/web_ui_scrim_top"
-      android:paddingStart="10dp"
-      android:paddingEnd="10dp"
-      android:paddingTop="8dp"
-      android:paddingBottom="10dp">
+      android:background="@drawable/webui_top_scrim"
+      android:paddingStart="12dp"
+      android:paddingEnd="12dp"
+      android:paddingTop="10dp"
+      android:paddingBottom="12dp">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -27,31 +27,33 @@
         android:gravity="center_vertical"
         android:layoutDirection="ltr">
 
+      <!-- Back Button -->
       <ImageButton
           android:id="@+id/back_btn"
-          android:layout_width="34dp"
-          android:layout_height="34dp"
+          android:layout_width="36dp"
+          android:layout_height="36dp"
           android:src="@drawable/ic_back"
           android:tint="#FFFFFF"
           android:contentDescription="@string/cd_back"
-          android:background="@android:color/transparent"
+          android:background="?attr/selectableItemBackgroundBorderless"
           android:scaleType="centerInside" />
 
-      <!-- Lock on top-left next to Back -->
+      <!-- Lock Button right next to Back -->
       <TextView
           android:id="@+id/lock_btn"
-          style="@style/HikariPill"
-          android:layout_width="34dp"
-          android:layout_height="34dp"
+          android:layout_width="36dp"
+          android:layout_height="36dp"
           android:layout_marginStart="4dp"
-          android:padding="7dp"
+          android:padding="8dp"
           android:gravity="center"
           android:drawableStart="@drawable/ic_lock"
+          android:drawableTint="#FFFFFF"
           android:drawablePadding="0dp"
           android:text=""
-          android:background="@android:color/transparent"
+          android:background="?attr/selectableItemBackgroundBorderless"
           android:contentDescription="@string/cd_lock_controls" />
 
+      <!-- Title & Subtitle Stack -->
       <LinearLayout
           android:layout_width="0dp"
           android:layout_height="wrap_content"
@@ -59,15 +61,15 @@
           android:minWidth="80dp"
           android:orientation="vertical"
           android:gravity="center_vertical"
-          android:paddingStart="8dp"
-          android:paddingEnd="8dp">
+          android:paddingStart="10dp"
+          android:paddingEnd="10dp">
 
         <TextView
             android:id="@+id/title_text"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:textSize="14dp"
-            android:textStyle="normal"
+            android:textSize="15dp"
+            android:textStyle="bold"
             android:textColor="#FFFFFF"
             android:maxLines="1"
             android:ellipsize="end" />
@@ -76,64 +78,49 @@
             android:id="@+id/subtitle_text"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="1dp"
+            android:layout_marginTop="2dp"
             android:textSize="11dp"
             android:textColor="#BFFFFFFF"
             android:maxLines="1"
             android:ellipsize="end"
             android:visibility="gone" />
 
-        <HorizontalScrollView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:scrollbars="none"
-            android:overScrollMode="never"
-            android:clipToPadding="false"
-            android:visibility="gone">
-
-          <LinearLayout
-              android:layout_width="wrap_content"
-              android:layout_height="wrap_content"
-              android:orientation="horizontal"
-              android:gravity="center_vertical">
-
-            <TextView
-                android:id="@+id/badge_duration"
-                style="@style/HikariBadge"
-                android:visibility="gone" />
-
-            <TextView
-                android:id="@+id/badge_source"
-                style="@style/HikariBadge"
-                android:visibility="gone" />
-          </LinearLayout>
-        </HorizontalScrollView>
+        <!-- Hidden legacy badges kept for ID compatibility -->
+        <TextView
+            android:id="@+id/badge_duration"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:visibility="gone" />
+        <TextView
+            android:id="@+id/badge_source"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:visibility="gone" />
       </LinearLayout>
 
-      <!-- Top-right green-tinted quality/aspect pill + settings gear -->
+      <!-- Green Resolution/Aspect Pill (e.g. 302p / 480p) -->
       <TextView
           android:id="@+id/badge_quality"
           android:layout_width="wrap_content"
           android:layout_height="wrap_content"
-          android:layout_marginEnd="6dp"
+          android:layout_marginEnd="8dp"
           android:paddingStart="10dp"
           android:paddingEnd="10dp"
           android:paddingTop="4dp"
           android:paddingBottom="4dp"
-          android:textSize="11dp"
+          android:textSize="12dp"
+          android:textStyle="bold"
           android:textColor="#66DC77"
-          android:background="@drawable/web_ui_green_pill"
+          android:background="@drawable/webui_green_badge"
           android:visibility="gone" />
 
+      <!-- Top-Right Settings Gear -->
       <HorizontalScrollView
           android:id="@+id/player_top_scroll"
           android:layout_width="wrap_content"
           android:layout_height="wrap_content"
           android:scrollbars="none"
           android:overScrollMode="never"
-          android:clipToPadding="false"
-          android:fillViewport="true"
           android:layoutDirection="ltr">
 
         <LinearLayout
@@ -145,131 +132,231 @@
             android:layoutDirection="ltr">
 
           <TextView
-              android:id="@+id/fav_btn"
-              style="@style/HikariPill"
-              android:drawableStart="@drawable/ic_heart"
-              android:text="@string/player_top_favorite"
-              android:visibility="gone"
-              android:contentDescription="@string/cd_add_to_library" />
-
-          <TextView
-              android:id="@+id/download_btn"
-              style="@style/HikariPill"
-              android:drawableStart="@drawable/ic_download"
-              android:text="@string/player_top_download"
-              android:visibility="gone"
-              android:contentDescription="@string/cd_download" />
-
-          <TextView
-              android:id="@+id/pip_btn"
-              style="@style/HikariPill"
-              android:drawableStart="@drawable/ic_pip"
-              android:text="@string/player_top_pip"
-              android:visibility="gone"
-              android:contentDescription="@string/cd_pip" />
-
-          <TextView
               android:id="@+id/options_btn"
-              style="@style/HikariPill"
-              android:layout_width="34dp"
-              android:layout_height="34dp"
+              android:layout_width="36dp"
+              android:layout_height="36dp"
               android:padding="7dp"
               android:gravity="center"
               android:drawableStart="@drawable/ic_settings"
+              android:drawableTint="#FFFFFF"
               android:drawablePadding="0dp"
               android:text=""
-              android:background="@android:color/transparent"
+              android:background="?attr/selectableItemBackgroundBorderless"
               android:contentDescription="@string/cd_player_options" />
+
+          <!-- Unused top buttons kept GONE so bindings never null-crash -->
+          <TextView
+              android:id="@+id/fav_btn"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
+              android:visibility="gone" />
+
+          <TextView
+              android:id="@+id/download_btn"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
+              android:visibility="gone" />
+
+          <TextView
+              android:id="@+id/pip_btn"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
+              android:visibility="gone" />
         </LinearLayout>
       </HorizontalScrollView>
     </LinearLayout>
   </LinearLayout>
 
-  <!-- Right vertical glass pill rail: Fullscreen/Resize, Servers, Episodes -->
+  <!-- 2. CENTER TRANSPORT CONTROLS (-10s, Glowing Green Play/Pause, +10s) -->
+  <LinearLayout
+      android:id="@id/exo_center_controls"
+      android:layout_width="wrap_content"
+      android:layout_height="wrap_content"
+      android:layout_gravity="center"
+      android:background="@android:color/transparent"
+      android:orientation="vertical"
+      android:gravity="center"
+      android:clipToPadding="false"
+      android:layoutDirection="ltr">
+
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layoutDirection="ltr">
+
+      <ImageButton android:id="@id/exo_prev"
+          style="@style/ExoStyledControls.Button.Center.Previous"
+          android:layout_width="30dp"
+          android:layout_height="30dp"
+          android:visibility="gone" />
+
+      <!-- Rewind 10s Circle -->
+      <FrameLayout
+          android:layout_width="48dp"
+          android:layout_height="48dp"
+          android:layout_marginEnd="24dp"
+          android:background="@drawable/webui_glass_circle"
+          android:addStatesFromChildren="true">
+        <Button android:id="@id/exo_rew_with_amount"
+            style="@style/ExoStyledControls.Button.Center.RewWithAmount"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_marginStart="0dp"
+            android:layout_marginEnd="0dp"
+            android:layout_gravity="center"
+            android:gravity="center"
+            android:textAlignment="center"
+            android:includeFontPadding="false"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp"
+            android:drawableTop="@null"
+            android:drawableBottom="@null"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:padding="0dp"
+            android:singleLine="false" />
+      </FrameLayout>
+
+      <!-- Glowing Green Center Play/Pause Button -->
+      <ImageButton
+          android:id="@id/exo_play_pause"
+          style="@style/ExoStyledControls.Button.Center.PlayPause"
+          android:layout_width="78dp"
+          android:layout_height="78dp"
+          android:padding="20dp"
+          android:tint="#FFFFFF"
+          android:background="@drawable/webui_play_glow" />
+
+      <!-- Forward 10s Circle -->
+      <FrameLayout
+          android:layout_width="48dp"
+          android:layout_height="48dp"
+          android:layout_marginStart="24dp"
+          android:background="@drawable/webui_glass_circle"
+          android:addStatesFromChildren="true">
+        <Button android:id="@id/exo_ffwd_with_amount"
+            style="@style/ExoStyledControls.Button.Center.FfwdWithAmount"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_marginStart="0dp"
+            android:layout_marginEnd="0dp"
+            android:layout_gravity="center"
+            android:gravity="center"
+            android:textAlignment="center"
+            android:includeFontPadding="false"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp"
+            android:drawableTop="@null"
+            android:drawableBottom="@null"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:padding="0dp"
+            android:singleLine="false" />
+      </FrameLayout>
+
+      <ImageButton android:id="@id/exo_next"
+          style="@style/ExoStyledControls.Button.Center.Next"
+          android:layout_width="30dp"
+          android:layout_height="30dp"
+          android:visibility="gone" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/play_hint"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:visibility="gone" />
+  </LinearLayout>
+
+  <!-- 3. RIGHT VERTICAL PILL RAIL (Fullscreen, Servers, Episodes) -->
   <LinearLayout
       android:id="@+id/player_right_actions"
       android:layout_width="wrap_content"
       android:layout_height="wrap_content"
       android:layout_gravity="end|center_vertical"
-      android:layout_marginEnd="12dp"
+      android:layout_marginEnd="14dp"
       android:orientation="vertical"
       android:gravity="center_horizontal"
-      android:background="@drawable/web_ui_glass_rail"
-      android:paddingStart="6dp"
-      android:paddingEnd="6dp"
-      android:paddingTop="12dp"
-      android:paddingBottom="12dp"
+      android:background="@drawable/webui_glass_rail"
+      android:paddingStart="8dp"
+      android:paddingEnd="8dp"
+      android:paddingTop="14dp"
+      android:paddingBottom="14dp"
       android:layoutDirection="ltr">
 
+    <!-- Fullscreen / Resize Toggle -->
     <ImageButton
         android:id="@+id/resize_btn"
-        android:layout_width="34dp"
-        android:layout_height="34dp"
-        android:layout_marginBottom="10dp"
+        android:layout_width="36dp"
+        android:layout_height="36dp"
+        android:layout_marginBottom="14dp"
         android:src="@drawable/ic_resize"
         android:tint="#FFFFFF"
         android:contentDescription="@string/cd_fit_or_crop"
-        android:background="@android:color/transparent"
+        android:background="?attr/selectableItemBackgroundBorderless"
         android:scaleType="centerInside" />
 
+    <!-- Servers Button -->
     <TextView
         android:id="@+id/sources_btn"
-        style="@style/HikariPill"
-        android:layout_marginBottom="10dp"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="14dp"
         android:drawableTop="@drawable/ic_server"
-        android:drawableStart="@null"
-        android:drawablePadding="3dp"
+        android:drawableTint="#FFFFFF"
+        android:drawablePadding="4dp"
         android:gravity="center"
-        android:background="@android:color/transparent"
+        android:textColor="#E6FFFFFF"
         android:textSize="10dp"
         android:text="@string/player_source" />
 
+    <!-- Episodes Button -->
     <TextView
         android:id="@+id/episodes_btn"
-        style="@style/HikariPill"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
         android:drawableTop="@drawable/ic_episodes"
-        android:drawableStart="@null"
-        android:drawablePadding="3dp"
+        android:drawableTint="#FFFFFF"
+        android:drawablePadding="4dp"
         android:gravity="center"
-        android:background="@android:color/transparent"
+        android:textColor="#E6FFFFFF"
         android:textSize="10dp"
         android:text="@string/player_episodes" />
 
     <TextView
         android:id="@+id/enhance_btn"
-        style="@style/HikariPill"
-        android:drawableStart="@drawable/ic_enhance"
-        android:text="@string/player_enhance"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
         android:visibility="gone" />
 
     <TextView
         android:id="@+id/external_btn"
-        style="@style/HikariPill"
-        android:drawableStart="@drawable/ic_external"
-        android:text="@string/player_external"
-        android:contentDescription="@string/cd_external_player"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
         android:visibility="gone" />
   </LinearLayout>
 
-  <!-- Bottom bar: centered Quality | Audio | Subs glass pill, then timeline + Ends at -->
+  <!-- 4. BOTTOM CONTROL CLUSTER & TIMELINE -->
   <LinearLayout
       android:id="@id/exo_bottom_bar"
       android:layout_width="match_parent"
       android:layout_height="wrap_content"
       android:layout_gravity="bottom"
       android:orientation="vertical"
-      android:background="@drawable/web_ui_scrim_bottom"
-      android:paddingStart="10dp"
-      android:paddingEnd="10dp"
-      android:paddingTop="8dp"
+      android:background="@drawable/webui_bottom_scrim"
+      android:paddingStart="12dp"
+      android:paddingEnd="12dp"
+      android:paddingTop="10dp"
       android:paddingBottom="14dp"
       android:layoutDirection="ltr">
 
-    <!-- Centered glass pill: Quality | Audio | Subs -->
+    <!-- Centered Glass Pill: Quality | Audio | Subs -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginBottom="8dp"
+        android:layout_marginBottom="10dp"
         android:orientation="horizontal"
         android:gravity="center"
         android:layoutDirection="ltr">
@@ -288,11 +375,11 @@
           android:overScrollMode="never"
           android:clipToPadding="false"
           android:descendantFocusability="blocksDescendants"
-          android:background="@drawable/web_ui_glass_pill"
-          android:paddingStart="8dp"
-          android:paddingEnd="8dp"
-          android:paddingTop="4dp"
-          android:paddingBottom="4dp">
+          android:background="@drawable/webui_glass_pill"
+          android:paddingStart="10dp"
+          android:paddingEnd="10dp"
+          android:paddingTop="6dp"
+          android:paddingBottom="6dp">
 
         <LinearLayout
             android:id="@+id/player_pills"
@@ -304,149 +391,147 @@
 
           <TextView
               android:id="@+id/quality_btn"
-              style="@style/HikariPill"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
               android:drawableStart="@drawable/ic_quality"
-              android:drawablePadding="5dp"
-              android:background="@android:color/transparent"
-              android:textSize="11dp"
+              android:drawableTint="#FFFFFF"
+              android:drawablePadding="6dp"
+              android:gravity="center_vertical"
+              android:paddingStart="6dp"
+              android:paddingEnd="8dp"
+              android:textColor="#F2FFFFFF"
+              android:textSize="12dp"
               android:text="@string/player_quality" />
 
           <View
               android:layout_width="1dp"
               android:layout_height="14dp"
-              android:layout_marginStart="4dp"
-              android:layout_marginEnd="4dp"
               android:background="#33FFFFFF" />
 
           <TextView
               android:id="@+id/audio_btn"
-              style="@style/HikariPill"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
               android:drawableStart="@drawable/ic_audio"
-              android:drawablePadding="5dp"
-              android:background="@android:color/transparent"
-              android:textSize="11dp"
+              android:drawableTint="#FFFFFF"
+              android:drawablePadding="6dp"
+              android:gravity="center_vertical"
+              android:paddingStart="8dp"
+              android:paddingEnd="8dp"
+              android:textColor="#F2FFFFFF"
+              android:textSize="12dp"
               android:text="@string/player_audio" />
 
           <View
               android:layout_width="1dp"
               android:layout_height="14dp"
-              android:layout_marginStart="4dp"
-              android:layout_marginEnd="4dp"
               android:background="#33FFFFFF" />
 
           <TextView
               android:id="@+id/subs_btn"
-              style="@style/HikariPill"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
               android:drawableStart="@drawable/ic_subtitles"
-              android:drawablePadding="5dp"
-              android:background="@android:color/transparent"
-              android:textSize="11dp"
+              android:drawableTint="#FFFFFF"
+              android:drawablePadding="6dp"
+              android:gravity="center_vertical"
+              android:paddingStart="8dp"
+              android:paddingEnd="6dp"
+              android:textColor="#F2FFFFFF"
+              android:textSize="12dp"
               android:text="@string/player_subtitles" />
 
+          <!-- Legacy pill IDs kept GONE -->
           <TextView
               android:id="@+id/speed_btn"
-              style="@style/HikariPill"
-              android:drawableStart="@drawable/ic_speed"
-              android:drawableEnd="@drawable/ic_chevron_down"
-              android:text="1x"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
               android:visibility="gone" />
-
           <TextView
               android:id="@+id/channels_btn"
-              style="@style/HikariPill"
-              android:drawableStart="@drawable/ic_channels"
-              android:text="@string/player_channels"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
               android:visibility="gone" />
-
           <TextView
               android:id="@+id/prev_ep_btn"
-              style="@style/HikariPill"
-              android:drawableStart="@drawable/ic_prev_ep"
-              android:text="@string/player_prev_episode"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
               android:visibility="gone" />
-
           <TextView
               android:id="@+id/next_ep_btn"
-              style="@style/HikariPill"
-              android:drawableStart="@drawable/ic_next_ep"
-              android:text="@string/player_next_episode"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
               android:visibility="gone" />
-
           <TextView
               android:id="@+id/autoplay_btn"
-              style="@style/HikariPill"
-              android:drawableStart="@drawable/ic_autoplay"
-              android:text="@string/player_autoplay_on"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
               android:visibility="gone" />
-
           <TextView
               android:id="@+id/rotate_btn"
-              style="@style/HikariPill"
-              android:drawableStart="@drawable/ic_rotate"
-              android:text="@string/player_rotate"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
               android:visibility="gone" />
-
           <TextView
               android:id="@+id/skip_btn"
-              style="@style/HikariPill"
-              android:drawableStart="@drawable/ic_skip"
-              android:text="@string/player_skip_intro"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
               android:visibility="gone" />
         </LinearLayout>
       </HorizontalScrollView>
     </LinearLayout>
 
-    <!-- Time labels + scrubber row -->
+    <!-- Timestamps + "Ends ..." row above scrubber bar -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
         android:gravity="center_vertical"
+        android:paddingStart="4dp"
+        android:paddingEnd="4dp"
         android:layoutDirection="ltr">
 
       <TextView
           android:id="@id/exo_position"
           style="@style/HikariTime"
-          android:layout_marginStart="6dp"
-          android:textSize="11dp" />
+          android:textColor="#F2FFFFFF"
+          android:textSize="12dp" />
 
-      <androidx.media3.ui.DefaultTimeBar
-          android:id="@id/exo_progress"
-          android:focusable="true"
-          android:focusableInTouchMode="true"
-          android:nextFocusDown="@+id/player_pill_scroll"
+      <TextView
+          android:id="@+id/ends_at_text"
           android:layout_width="0dp"
-          android:layout_height="20dp"
+          android:layout_height="wrap_content"
           android:layout_weight="1"
-          android:layout_marginStart="8dp"
-          android:layout_marginEnd="8dp"
-          app:bar_height="4dp"
-          app:bar_gravity="center"
-          app:touch_target_height="20dp"
-          app:played_color="#46BE56"
-          app:buffered_color="#66FFFFFF"
-          app:unplayed_color="#38FFFFFF"
-          app:scrubber_color="#FFFFFF"
-          app:scrubber_enabled_size="12dp"
-          app:scrubber_dragged_size="15dp" />
+          android:gravity="center"
+          android:textColor="#BFFFFFFF"
+          android:textSize="12dp"
+          android:visibility="invisible" />
 
       <TextView
           android:id="@id/exo_duration"
           style="@style/HikariTime"
-          android:layout_marginEnd="6dp"
-          android:textSize="11dp" />
+          android:textColor="#F2FFFFFF"
+          android:textSize="12dp" />
     </LinearLayout>
 
-    <TextView
-        android:id="@+id/ends_at_text"
-        style="@style/HikariTime"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="center_horizontal"
+    <!-- Full-width Green Timeline Scrubber -->
+    <androidx.media3.ui.DefaultTimeBar
+        android:id="@id/exo_progress"
+        android:focusable="true"
+        android:focusableInTouchMode="true"
+        android:nextFocusDown="@+id/player_pill_scroll"
+        android:layout_width="match_parent"
+        android:layout_height="22dp"
         android:layout_marginTop="2dp"
-        android:textSize="11dp"
-        android:textColor="#B3FFFFFF"
-        android:visibility="gone" />
+        app:bar_height="5dp"
+        app:bar_gravity="center"
+        app:touch_target_height="22dp"
+        app:played_color="#46BE56"
+        app:buffered_color="#55FFFFFF"
+        app:unplayed_color="#38FFFFFF"
+        app:scrubber_color="#FFFFFF"
+        app:scrubber_enabled_size="12dp"
+        app:scrubber_dragged_size="16dp" />
 
     <!-- Hidden media3 basic controls (required by PlayerControlViewLayoutManager) -->
     <LinearLayout
@@ -512,112 +597,6 @@
     <ImageButton android:id="@id/exo_minimal_fullscreen"
         style="@style/ExoStyledControls.Button.Bottom.FullScreen" />
 
-  </LinearLayout>
-
-  <!-- Center cluster: -10s circle, glowing green Play/Pause circle, +10s circle -->
-  <LinearLayout
-      android:id="@id/exo_center_controls"
-      android:layout_width="wrap_content"
-      android:layout_height="wrap_content"
-      android:layout_gravity="center"
-      android:background="@android:color/transparent"
-      android:orientation="vertical"
-      android:gravity="center"
-      android:clipToPadding="false"
-      android:layoutDirection="ltr">
-
-    <LinearLayout
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:gravity="center_vertical"
-        android:layoutDirection="ltr">
-
-      <ImageButton android:id="@id/exo_prev"
-          style="@style/ExoStyledControls.Button.Center.Previous"
-          android:layout_width="30dp"
-          android:layout_height="30dp"
-          android:background="@drawable/web_ui_glass_circle"
-          android:tint="#FFFFFF"
-          android:visibility="gone" />
-
-      <FrameLayout
-          android:layout_width="44dp"
-          android:layout_height="44dp"
-          android:layout_marginEnd="18dp"
-          android:background="@drawable/web_ui_glass_circle"
-          android:addStatesFromChildren="true">
-        <Button android:id="@id/exo_rew_with_amount"
-            style="@style/ExoStyledControls.Button.Center.RewWithAmount"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
-            android:layout_marginStart="0dp"
-            android:layout_marginEnd="0dp"
-            android:layout_gravity="center"
-            android:gravity="center"
-            android:textAlignment="center"
-            android:includeFontPadding="false"
-            android:textSize="11sp"
-            android:drawableTop="@null"
-            android:drawableBottom="@null"
-            android:minWidth="0dp"
-            android:minHeight="0dp"
-            android:padding="0dp"
-            android:singleLine="false" />
-      </FrameLayout>
-
-      <ImageButton
-          android:id="@id/exo_play_pause"
-          style="@style/ExoStyledControls.Button.Center.PlayPause"
-          android:layout_width="74dp"
-          android:layout_height="74dp"
-          android:padding="18dp"
-          android:background="@drawable/web_ui_play_glow" />
-
-      <FrameLayout
-          android:layout_width="44dp"
-          android:layout_height="44dp"
-          android:layout_marginStart="18dp"
-          android:background="@drawable/web_ui_glass_circle"
-          android:addStatesFromChildren="true">
-        <Button android:id="@id/exo_ffwd_with_amount"
-            style="@style/ExoStyledControls.Button.Center.FfwdWithAmount"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
-            android:layout_marginStart="0dp"
-            android:layout_marginEnd="0dp"
-            android:layout_gravity="center"
-            android:gravity="center"
-            android:textAlignment="center"
-            android:includeFontPadding="false"
-            android:textSize="11sp"
-            android:drawableTop="@null"
-            android:drawableBottom="@null"
-            android:minWidth="0dp"
-            android:minHeight="0dp"
-            android:padding="0dp"
-            android:singleLine="false" />
-      </FrameLayout>
-
-      <ImageButton android:id="@id/exo_next"
-          style="@style/ExoStyledControls.Button.Center.Next"
-          android:layout_width="30dp"
-          android:layout_height="30dp"
-          android:background="@drawable/web_ui_glass_circle"
-          android:tint="#FFFFFF"
-          android:visibility="gone" />
-    </LinearLayout>
-
-    <TextView
-        android:id="@+id/play_hint"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
-        android:text="@string/player_tap_to_play"
-        android:textSize="10dp"
-        android:textStyle="bold"
-        android:textColor="#DDFFFFFF"
-        android:visibility="gone" />
   </LinearLayout>
 
 </merge>
