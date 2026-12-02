@@ -1,459 +1,559 @@
 <?xml version="1.0" encoding="utf-8"?>
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:app="http://schemas.android.com/apk/res-auto"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:background="#000000"
-    android:keepScreenOn="true">
+<merge xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
 
-    <androidx.media3.ui.PlayerView
-        android:id="@+id/player_view"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        app:controller_layout_id="@layout/player_controller"
-        app:play_icon="@drawable/hikari_play"
-        app:pause_icon="@drawable/hikari_pause"
-        app:show_buffering="when_playing" />
+  <View android:id="@id/exo_controls_background"
+      android:layout_width="0dp"
+      android:layout_height="0dp"
+      android:background="#3D000000"/>
 
-    <FrameLayout
-        android:id="@+id/loading_banner"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:background="@drawable/player_banner_fallback"
-        android:clickable="true"
-        android:focusable="true"
-        android:visibility="gone">
-
-        <ImageView
-            android:id="@+id/loading_backdrop"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:scaleType="centerCrop" />
-
-        <View
-            android:id="@+id/loading_scrim"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:background="@drawable/player_banner_scrim" />
-
-        <View
-            android:id="@+id/loading_glow"
-            android:layout_width="520dp"
-            android:layout_height="520dp"
-            android:layout_gravity="center"
-            android:background="@drawable/player_banner_glow"
-            android:visibility="gone" />
-
-        <View
-            android:id="@+id/loading_effect_ring"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:layout_margin="8dp"
-            android:background="@drawable/player_banner_effect_ring"
-            android:visibility="gone" />
-
-        <FrameLayout
-            android:id="@+id/loading_ring_frame"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="center">
-
-            <LinearLayout
-                android:id="@+id/loading_title_box"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_gravity="center"
-                android:orientation="vertical"
-                android:gravity="center_horizontal"
-                android:paddingStart="28dp"
-                android:paddingEnd="28dp">
-
-                <ImageView
-                    android:id="@+id/loading_card_poster"
-                    android:layout_width="128dp"
-                    android:layout_height="192dp"
-                    android:layout_marginBottom="14dp"
-                    android:background="@drawable/player_banner_card"
-                    android:scaleType="centerCrop"
-                    android:visibility="gone" />
-
-                <ImageView
-                    android:id="@+id/loading_logo"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:adjustViewBounds="true"
-                    android:scaleType="fitCenter"
-                    android:contentDescription="@string/app_name"
-                    android:visibility="gone" />
-
-                <TextView
-                    android:id="@+id/loading_title"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:gravity="center"
-                    android:maxLines="3"
-                    android:ellipsize="end"
-                    android:textColor="#FFFFFF"
-                    android:textSize="32sp"
-                    android:textStyle="bold"
-                    android:letterSpacing="0.10"
-                    android:shadowColor="#CC000000"
-                    android:shadowRadius="18"
-                    android:shadowDx="0"
-                    android:shadowDy="3" />
-
-                <TextView
-                    android:id="@+id/loading_episode"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:gravity="center"
-                    android:textColor="@color/hikari_accent_mid"
-                    android:textSize="14sp"
-                    android:textStyle="bold"
-                    android:visibility="gone" />
-
-                <TextView
-                    android:id="@+id/loading_detail"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:gravity="center"
-                    android:maxLines="2"
-                    android:ellipsize="end"
-                    android:textColor="#CCFFFFFF"
-                    android:textSize="13sp"
-                    android:visibility="gone" />
-            </LinearLayout>
-        </FrameLayout>
-
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="bottom|center_horizontal"
-            android:orientation="horizontal"
-            android:gravity="center_vertical"
-            android:paddingBottom="56dp">
-
-            <ProgressBar
-                android:layout_width="18dp"
-                android:layout_height="18dp"
-                android:indeterminateTint="@color/hikari_accent_mid" />
-
-            <TextView
-                android:id="@+id/loading_status"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="10dp"
-                android:maxLines="3"
-                android:ellipsize="end"
-                android:text="Finding the best server…"
-                android:textColor="#CCFFFFFF"
-                android:textSize="13sp" />
-        </LinearLayout>
-
-        <View
-            android:id="@+id/loading_effect_sheen"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:background="@drawable/player_banner_effect_sheen"
-            android:visibility="gone" />
-
-        <View
-            android:id="@+id/loading_effect_frame"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:layout_margin="18dp"
-            android:background="@drawable/player_banner_effect_frame"
-            android:visibility="gone" />
-    </FrameLayout>
-
-    <FrameLayout
-        android:id="@+id/loading_spinner"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:background="@drawable/player_banner_fallback"
-        android:clickable="true"
-        android:focusable="true"
-        android:visibility="gone">
-
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="center"
-            android:orientation="vertical"
-            android:gravity="center_horizontal">
-
-            <ProgressBar
-                android:layout_width="52dp"
-                android:layout_height="52dp"
-                android:indeterminateTint="@color/hikari_accent_mid" />
-
-            <TextView
-                android:id="@+id/loading_spinner_status"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="14dp"
-                android:gravity="center"
-                android:maxLines="4"
-                android:paddingStart="24dp"
-                android:paddingEnd="24dp"
-                android:ellipsize="end"
-                android:text="Finding the best server…"
-                android:textColor="#CCFFFFFF"
-                android:textSize="13sp" />
-        </LinearLayout>
-    </FrameLayout>
+  <!-- Top bar: Back + Lock on the left, Title + badges in the middle, Settings on the right -->
+  <LinearLayout
+      android:id="@+id/player_top_bar"
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:layout_gravity="top"
+      android:orientation="vertical"
+      android:background="@drawable/top_bar_bg"
+      android:paddingStart="8dp"
+      android:paddingEnd="8dp"
+      android:paddingTop="6dp"
+      android:paddingBottom="8dp">
 
     <LinearLayout
-        android:id="@+id/seek_feedback"
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_gravity="center"
-        android:orientation="vertical"
-        android:gravity="center"
-        android:padding="18dp"
-        android:visibility="gone">
-
-        <TextView
-            android:id="@+id/seek_icon"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:textSize="54sp"
-            android:textStyle="bold"
-            android:textColor="#FFFFFF"
-            android:shadowColor="#AA000000"
-            android:shadowRadius="8"
-            android:shadowDy="2"
-            android:shadowDx="0" />
-
-        <TextView
-            android:id="@+id/seek_text"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:textSize="22sp"
-            android:textStyle="bold"
-            android:textColor="@color/hikari_accent_mid"
-            android:shadowColor="#AA000000"
-            android:shadowRadius="8"
-            android:shadowDy="2"
-            android:shadowDx="0"
-            android:layout_marginTop="2dp" />
-    </LinearLayout>
-
-    <LinearLayout
-        android:id="@+id/hold_speed_badge"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="12dp"
         android:orientation="horizontal"
         android:gravity="center_vertical"
-        android:paddingStart="10dp"
-        android:paddingEnd="10dp"
-        android:paddingTop="5dp"
-        android:paddingBottom="5dp"
-        android:background="@drawable/player_speed_badge_bg"
-        android:visibility="gone">
+        android:layoutDirection="ltr">
+
+      <ImageButton
+          android:id="@+id/back_btn"
+          android:layout_width="30dp"
+          android:layout_height="30dp"
+          android:src="@drawable/ic_back"
+          android:tint="#FFFFFF"
+          android:contentDescription="@string/cd_back"
+          android:background="@drawable/circle_glass_ripple"
+          android:scaleType="centerInside" />
+
+      <!-- Lock moved to top-left next to Back -->
+      <TextView
+          android:id="@+id/lock_btn"
+          style="@style/HikariPill"
+          android:layout_width="30dp"
+          android:layout_height="30dp"
+          android:layout_marginStart="6dp"
+          android:padding="6dp"
+          android:gravity="center"
+          android:drawableStart="@drawable/ic_lock"
+          android:drawablePadding="0dp"
+          android:text=""
+          android:background="@drawable/circle_glass_ripple"
+          android:contentDescription="@string/cd_lock_controls" />
+
+      <LinearLayout
+          android:layout_width="0dp"
+          android:layout_height="wrap_content"
+          android:layout_weight="1"
+          android:minWidth="80dp"
+          android:orientation="vertical"
+          android:gravity="center_vertical"
+          android:paddingStart="10dp"
+          android:paddingEnd="8dp">
 
         <TextView
-            android:id="@+id/hold_speed_text"
-            android:layout_width="wrap_content"
+            android:id="@+id/title_text"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:textSize="13sp"
+            android:textSize="13dp"
             android:textStyle="bold"
-            android:textColor="#FFFFFF" />
+            android:textColor="#FFFFFF"
+            android:maxLines="1"
+            android:ellipsize="end" />
 
-        <TextView
+        <HorizontalScrollView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:scrollbars="none"
+            android:overScrollMode="never"
+            android:clipToPadding="false">
+
+          <LinearLayout
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
+              android:orientation="horizontal"
+              android:gravity="center_vertical">
+
+            <TextView
+                android:id="@+id/subtitle_text"
+                style="@style/HikariBadge"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/badge_duration"
+                style="@style/HikariBadge"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/badge_quality"
+                style="@style/HikariBadge.Accent"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/badge_source"
+                style="@style/HikariBadge"
+                android:visibility="gone" />
+          </LinearLayout>
+        </HorizontalScrollView>
+      </LinearLayout>
+
+      <!-- Top-right actions: Settings gear (others hidden by default via PlayerControls.kt) -->
+      <HorizontalScrollView
+          android:id="@+id/player_top_scroll"
+          android:layout_width="wrap_content"
+          android:layout_height="wrap_content"
+          android:scrollbars="none"
+          android:overScrollMode="never"
+          android:clipToPadding="false"
+          android:fillViewport="true"
+          android:layoutDirection="ltr">
+
+        <LinearLayout
+            android:id="@+id/player_top_actions"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginStart="3dp"
-            android:text="▶▶"
-            android:textSize="10sp"
-            android:textStyle="bold"
-            android:textColor="#FFFFFF" />
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:layoutDirection="ltr">
+
+          <TextView
+              android:id="@+id/fav_btn"
+              style="@style/HikariPill"
+              android:drawableStart="@drawable/ic_heart"
+              android:text="@string/player_top_favorite"
+              android:contentDescription="@string/cd_add_to_library" />
+
+          <TextView
+              android:id="@+id/download_btn"
+              style="@style/HikariPill"
+              android:drawableStart="@drawable/ic_download"
+              android:text="@string/player_top_download"
+              android:contentDescription="@string/cd_download" />
+
+          <TextView
+              android:id="@+id/pip_btn"
+              style="@style/HikariPill"
+              android:drawableStart="@drawable/ic_pip"
+              android:text="@string/player_top_pip"
+              android:contentDescription="@string/cd_pip" />
+
+          <TextView
+              android:id="@+id/options_btn"
+              style="@style/HikariPill"
+              android:drawableStart="@drawable/ic_settings"
+              android:text="@string/player_top_settings"
+              android:contentDescription="@string/cd_player_options" />
+        </LinearLayout>
+      </HorizontalScrollView>
     </LinearLayout>
+  </LinearLayout>
 
-    <FrameLayout
-        android:id="@+id/gesture_hud"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:alpha="0"
-        android:clickable="false"
-        android:focusable="false"
-        android:importantForAccessibility="no">
+  <!-- Right vertical translucent sidebar: 3 buttons (Zoom, Servers, Episodes) -->
+  <LinearLayout
+      android:id="@+id/player_right_actions"
+      android:layout_width="wrap_content"
+      android:layout_height="wrap_content"
+      android:layout_gravity="end|center_vertical"
+      android:layout_marginEnd="12dp"
+      android:orientation="vertical"
+      android:gravity="center_horizontal"
+      android:background="@drawable/hud_panel"
+      android:paddingStart="6dp"
+      android:paddingEnd="6dp"
+      android:paddingTop="10dp"
+      android:paddingBottom="10dp"
+      android:layoutDirection="ltr">
 
-        <LinearLayout
-            android:id="@+id/hud_bright"
-            android:layout_width="64dp"
-            android:layout_height="wrap_content"
-            android:layout_gravity="start|center_vertical"
-            android:layout_marginStart="14dp"
-            android:orientation="vertical"
-            android:gravity="center_horizontal"
-            android:background="@drawable/hud_panel"
-            android:paddingTop="14dp"
-            android:paddingBottom="12dp"
-            android:visibility="invisible">
-
-            <ImageView
-                android:layout_width="20dp"
-                android:layout_height="20dp"
-                android:src="@drawable/ic_brightness_high" />
-
-            <FrameLayout
-                android:id="@+id/hud_bright_track"
-                android:layout_width="8dp"
-                android:layout_height="150dp"
-                android:layout_marginTop="10dp"
-                android:layout_marginBottom="10dp"
-                android:background="@drawable/hud_track">
-
-                <View
-                    android:id="@+id/hud_bright_fill"
-                    android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_gravity="bottom"
-                    android:background="@drawable/hud_fill" />
-
-                <View
-                    android:id="@+id/hud_bright_thumb"
-                    android:layout_width="14dp"
-                    android:layout_height="14dp"
-                    android:layout_gravity="bottom|center_horizontal"
-                    android:background="@drawable/hud_thumb" />
-            </FrameLayout>
-
-            <ImageView
-                android:layout_width="20dp"
-                android:layout_height="20dp"
-                android:src="@drawable/ic_brightness_low" />
-
-            <TextView
-                android:id="@+id/hud_bright_value"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:textSize="12sp"
-                android:textStyle="bold"
-                android:textColor="#FFFFFF"
-                android:text="50%" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:id="@+id/hud_vol"
-            android:layout_width="64dp"
-            android:layout_height="wrap_content"
-            android:layout_gravity="end|center_vertical"
-            android:layout_marginEnd="14dp"
-            android:orientation="vertical"
-            android:gravity="center_horizontal"
-            android:background="@drawable/hud_panel"
-            android:paddingTop="14dp"
-            android:paddingBottom="12dp"
-            android:visibility="invisible">
-
-            <ImageView
-                android:layout_width="20dp"
-                android:layout_height="20dp"
-                android:src="@drawable/ic_volume_up" />
-
-            <FrameLayout
-                android:id="@+id/hud_vol_track"
-                android:layout_width="8dp"
-                android:layout_height="150dp"
-                android:layout_marginTop="10dp"
-                android:layout_marginBottom="10dp"
-                android:background="@drawable/hud_track">
-
-                <View
-                    android:id="@+id/hud_vol_fill"
-                    android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_gravity="bottom"
-                    android:background="@drawable/hud_fill" />
-
-                <View
-                    android:id="@+id/hud_vol_thumb"
-                    android:layout_width="14dp"
-                    android:layout_height="14dp"
-                    android:layout_gravity="bottom|center_horizontal"
-                    android:background="@drawable/hud_thumb" />
-            </FrameLayout>
-
-            <ImageView
-                android:layout_width="20dp"
-                android:layout_height="20dp"
-                android:src="@drawable/ic_volume_off" />
-
-            <TextView
-                android:id="@+id/hud_vol_value"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:textSize="12sp"
-                android:textStyle="bold"
-                android:textColor="#FFFFFF"
-                android:text="50%" />
-        </LinearLayout>
-    </FrameLayout>
-
-    <!-- Unlock button aligned with top-left Lock button -->
     <ImageButton
-        android:id="@+id/unlock_btn"
-        android:layout_width="30dp"
-        android:layout_height="30dp"
-        android:layout_gravity="top|start"
-        android:layout_marginTop="6dp"
-        android:layout_marginStart="44dp"
-        android:src="@drawable/ic_unlock"
+        android:id="@+id/resize_btn"
+        android:layout_width="34dp"
+        android:layout_height="34dp"
+        android:layout_marginBottom="8dp"
+        android:src="@drawable/ic_resize"
         android:tint="#FFFFFF"
+        android:contentDescription="@string/cd_fit_or_crop"
         android:background="@drawable/circle_glass_ripple"
-        android:scaleType="centerInside"
-        android:padding="6dp"
-        android:contentDescription="@string/cd_lock_controls"
+        android:scaleType="centerInside" />
+
+    <TextView
+        android:id="@+id/sources_btn"
+        style="@style/HikariPill.Accent"
+        android:layout_marginBottom="8dp"
+        android:drawableTop="@drawable/ic_server"
+        android:drawableStart="@null"
+        android:gravity="center"
+        android:maxWidth="72dp"
+        android:text="@string/player_source" />
+
+    <TextView
+        android:id="@+id/episodes_btn"
+        style="@style/HikariPill"
+        android:drawableTop="@drawable/ic_episodes"
+        android:drawableStart="@null"
+        android:gravity="center"
+        android:maxWidth="72dp"
+        android:text="@string/player_episodes" />
+
+    <TextView
+        android:id="@+id/enhance_btn"
+        style="@style/HikariPill.Accent"
+        android:drawableStart="@drawable/ic_enhance"
+        android:text="@string/player_enhance"
         android:visibility="gone" />
 
+    <TextView
+        android:id="@+id/external_btn"
+        style="@style/HikariPill"
+        android:drawableStart="@drawable/ic_external"
+        android:text="@string/player_external"
+        android:contentDescription="@string/cd_external_player"
+        android:visibility="gone" />
+  </LinearLayout>
+
+  <!-- Bottom bar: lifted seek bar, with the centered Quality | Audio | Subs pill below it -->
+  <LinearLayout
+      android:id="@id/exo_bottom_bar"
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:layout_gravity="bottom"
+      android:orientation="vertical"
+      android:background="@drawable/bottom_bar_bg"
+      android:paddingStart="8dp"
+      android:paddingEnd="8dp"
+      android:paddingTop="8dp"
+      android:paddingBottom="14dp"
+      android:layoutDirection="ltr">
+
+    <!-- Lifted seek bar row -->
     <LinearLayout
-        android:id="@+id/error_panel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layoutDirection="ltr">
+
+      <TextView
+          android:id="@id/exo_position"
+          style="@style/HikariTime"
+          android:layout_marginStart="8dp" />
+
+      <androidx.media3.ui.DefaultTimeBar
+          android:id="@id/exo_progress"
+          android:focusable="true"
+          android:focusableInTouchMode="true"
+          android:nextFocusDown="@+id/player_pill_scroll"
+          android:layout_width="0dp"
+          android:layout_height="22dp"
+          android:layout_weight="1"
+          android:layout_marginStart="6dp"
+          android:layout_marginEnd="6dp"
+          app:bar_height="5dp"
+          app:bar_gravity="center"
+          app:touch_target_height="22dp"
+          app:played_color="@color/hikari_accent_mid"
+          app:buffered_color="#66FFFFFF"
+          app:unplayed_color="#40FFFFFF"
+          app:scrubber_color="#FFFFFF"
+          app:scrubber_enabled_size="12dp"
+          app:scrubber_dragged_size="16dp" />
+
+      <TextView
+          android:id="@id/exo_duration"
+          style="@style/HikariTime"
+          android:layout_marginEnd="8dp" />
+    </LinearLayout>
+
+    <!-- Unified centered Quality | Audio | Subs capsule directly below the seek bar -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal"
+        android:gravity="center"
+        android:layoutDirection="ltr">
+
+      <View
+          android:id="@+id/player_left_spacer"
+          android:layout_width="0dp"
+          android:layout_height="1dp"
+          android:visibility="gone" />
+
+      <HorizontalScrollView
+          android:id="@+id/player_pill_scroll"
+          android:layout_width="wrap_content"
+          android:layout_height="wrap_content"
+          android:scrollbars="none"
+          android:overScrollMode="never"
+          android:clipToPadding="false"
+          android:descendantFocusability="blocksDescendants"
+          android:background="@drawable/hud_panel"
+          android:paddingStart="6dp"
+          android:paddingEnd="6dp"
+          android:paddingTop="3dp"
+          android:paddingBottom="3dp">
+
+        <LinearLayout
+            android:id="@+id/player_pills"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center"
+            android:layoutDirection="ltr">
+
+          <TextView
+              android:id="@+id/quality_btn"
+              style="@style/HikariPill"
+              android:drawableStart="@drawable/ic_quality"
+              android:text="@string/player_quality" />
+
+          <TextView
+              android:id="@+id/audio_btn"
+              style="@style/HikariPill"
+              android:drawableStart="@drawable/ic_audio"
+              android:text="@string/player_audio" />
+
+          <TextView
+              android:id="@+id/subs_btn"
+              style="@style/HikariPill"
+              android:drawableStart="@drawable/ic_subtitles"
+              android:text="@string/player_subtitles" />
+
+          <!-- Kept for PlayerActivity bindings; hidden by default in PlayerControls.kt -->
+          <TextView
+              android:id="@+id/speed_btn"
+              style="@style/HikariPill"
+              android:drawableStart="@drawable/ic_speed"
+              android:drawableEnd="@drawable/ic_chevron_down"
+              android:text="1x"
+              android:visibility="gone" />
+
+          <TextView
+              android:id="@+id/channels_btn"
+              style="@style/HikariPill"
+              android:drawableStart="@drawable/ic_channels"
+              android:text="@string/player_channels"
+              android:visibility="gone" />
+
+          <TextView
+              android:id="@+id/prev_ep_btn"
+              style="@style/HikariPill"
+              android:drawableStart="@drawable/ic_prev_ep"
+              android:text="@string/player_prev_episode"
+              android:visibility="gone" />
+
+          <TextView
+              android:id="@+id/next_ep_btn"
+              style="@style/HikariPill"
+              android:drawableStart="@drawable/ic_next_ep"
+              android:text="@string/player_next_episode"
+              android:visibility="gone" />
+
+          <TextView
+              android:id="@+id/autoplay_btn"
+              style="@style/HikariPill"
+              android:drawableStart="@drawable/ic_autoplay"
+              android:text="@string/player_autoplay_on"
+              android:visibility="gone" />
+
+          <TextView
+              android:id="@+id/rotate_btn"
+              style="@style/HikariPill"
+              android:drawableStart="@drawable/ic_rotate"
+              android:text="@string/player_rotate"
+              android:visibility="gone" />
+
+          <TextView
+              android:id="@+id/skip_btn"
+              style="@style/HikariPill.Accent"
+              android:drawableStart="@drawable/ic_skip"
+              android:text="@string/player_skip_intro"
+              android:visibility="gone" />
+        </LinearLayout>
+      </HorizontalScrollView>
+    </LinearLayout>
+
+    <!-- Hidden media3 basic controls (required by PlayerControlViewLayoutManager) -->
+    <LinearLayout
+        android:id="@id/exo_basic_controls"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_gravity="center"
-        android:orientation="vertical"
-        android:gravity="center"
-        android:background="#EE000000"
-        android:padding="24dp"
-        android:visibility="gone">
-        <TextView
-            android:id="@+id/error_title"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="Playback failed"
-            android:textSize="18sp"
-            android:textStyle="bold"
-            android:textColor="#FFFFFF" />
+        android:orientation="horizontal"
+        android:layoutDirection="ltr">
 
-        <TextView
-            android:id="@+id/error_text"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:textSize="13sp"
-            android:textColor="#FF8A80"
-            android:paddingTop="8dp"
-            android:maxWidth="320dp" />
+      <ImageButton android:id="@id/exo_vr"
+          style="@style/ExoStyledControls.Button.Bottom.VR"
+          android:visibility="gone" />
 
-        <TextView
-            android:id="@+id/next_btn"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="Try next server"
-            android:textSize="15sp"
-            android:textColor="#FFFFFF"
-            android:background="#33FFFFFF"
-            android:paddingStart="18dp"
-            android:paddingEnd="18dp"
-            android:paddingTop="10dp"
-            android:paddingBottom="10dp"
-            android:layout_marginTop="16dp" />
+      <ImageButton android:id="@id/exo_shuffle"
+          style="@style/ExoStyledControls.Button.Bottom.Shuffle"
+          android:visibility="gone" />
+
+      <ImageButton android:id="@id/exo_repeat_toggle"
+          style="@style/ExoStyledControls.Button.Bottom.RepeatToggle"
+          android:visibility="gone" />
+
+      <ImageButton android:id="@id/exo_settings"
+          style="@style/ExoStyledControls.Button.Bottom.Settings"
+          android:visibility="gone" />
+
+      <ImageButton android:id="@id/exo_fullscreen"
+          style="@style/ExoStyledControls.Button.Bottom.FullScreen"
+          android:visibility="gone" />
+
+      <ImageButton android:id="@id/exo_overflow_show"
+          style="@style/ExoStyledControls.Button.Bottom.OverflowShow"
+          android:visibility="gone" />
     </LinearLayout>
-</FrameLayout>
+  </LinearLayout>
+
+  <HorizontalScrollView android:id="@id/exo_extra_controls_scroll_view"
+      android:layout_width="wrap_content"
+      android:layout_height="wrap_content"
+      android:layout_gravity="bottom|end"
+      android:visibility="invisible">
+
+    <LinearLayout android:id="@id/exo_extra_controls"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layoutDirection="ltr">
+
+      <ImageButton android:id="@id/exo_overflow_hide"
+          style="@style/ExoStyledControls.Button.Bottom.OverflowHide" />
+
+    </LinearLayout>
+  </HorizontalScrollView>
+
+  <LinearLayout android:id="@id/exo_minimal_controls"
+      android:layout_width="wrap_content"
+      android:layout_height="wrap_content"
+      android:layout_gravity="bottom|end"
+      android:layout_marginBottom="@dimen/exo_styled_minimal_controls_margin_bottom"
+      android:orientation="horizontal"
+      android:gravity="center_vertical"
+      android:layoutDirection="ltr"
+      android:visibility="gone">
+
+    <ImageButton android:id="@id/exo_minimal_fullscreen"
+        style="@style/ExoStyledControls.Button.Bottom.FullScreen" />
+
+  </LinearLayout>
+
+  <!-- Center cluster: -10s, Play/Pause, +10s -->
+  <LinearLayout
+      android:id="@id/exo_center_controls"
+      android:layout_width="wrap_content"
+      android:layout_height="wrap_content"
+      android:layout_gravity="center"
+      android:background="@android:color/transparent"
+      android:orientation="vertical"
+      android:gravity="center"
+      android:clipToPadding="false"
+      android:layoutDirection="ltr">
+
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layoutDirection="ltr">
+
+      <ImageButton android:id="@id/exo_prev"
+          style="@style/ExoStyledControls.Button.Center.Previous"
+          android:layout_width="30dp"
+          android:layout_height="30dp"
+          android:background="@drawable/circle_glass_ripple"
+          android:tint="#FFFFFF"
+          android:visibility="gone" />
+
+      <FrameLayout
+          android:layout_width="38dp"
+          android:layout_height="38dp"
+          android:layout_marginEnd="14dp"
+          android:background="@drawable/circle_glass_ripple"
+          android:addStatesFromChildren="true">
+        <Button android:id="@id/exo_rew_with_amount"
+            style="@style/ExoStyledControls.Button.Center.RewWithAmount"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:layout_marginStart="0dp"
+            android:layout_marginEnd="0dp"
+            android:layout_gravity="center"
+            android:gravity="center"
+            android:textAlignment="center"
+            android:includeFontPadding="false"
+            android:textSize="12sp"
+            android:drawableTop="@null"
+            android:drawableBottom="@null"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:padding="0dp"
+            android:singleLine="false" />
+      </FrameLayout>
+
+      <ImageButton
+          android:id="@id/exo_play_pause"
+          style="@style/ExoStyledControls.Button.Center.PlayPause"
+          android:layout_width="56dp"
+          android:layout_height="56dp"
+          android:padding="10dp"
+          android:background="@drawable/player_play_ring" />
+
+      <FrameLayout
+          android:layout_width="38dp"
+          android:layout_height="38dp"
+          android:layout_marginStart="14dp"
+          android:background="@drawable/circle_glass_ripple"
+          android:addStatesFromChildren="true">
+        <Button android:id="@id/exo_ffwd_with_amount"
+            style="@style/ExoStyledControls.Button.Center.FfwdWithAmount"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:layout_marginStart="0dp"
+            android:layout_marginEnd="0dp"
+            android:layout_gravity="center"
+            android:gravity="center"
+            android:textAlignment="center"
+            android:includeFontPadding="false"
+            android:textSize="12sp"
+            android:drawableTop="@null"
+            android:drawableBottom="@null"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:padding="0dp"
+            android:singleLine="false" />
+      </FrameLayout>
+
+      <ImageButton android:id="@id/exo_next"
+          style="@style/ExoStyledControls.Button.Center.Next"
+          android:layout_width="30dp"
+          android:layout_height="30dp"
+          android:background="@drawable/circle_glass_ripple"
+          android:tint="#FFFFFF"
+          android:visibility="gone" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/play_hint"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:text="@string/player_tap_to_play"
+        android:textSize="10dp"
+        android:textStyle="bold"
+        android:textColor="#DDFFFFFF"
+        android:visibility="gone" />
+  </LinearLayout>
+
+</merge>
