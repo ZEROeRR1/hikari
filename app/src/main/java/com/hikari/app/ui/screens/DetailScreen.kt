@@ -9674,7 +9674,7 @@ private fun cleanWrappedMediaUrl(rawUrl: String): String {
             val matches = directUrlRegex.findAll(cur).map { m ->
                 runCatching {
                     java.net.URLDecoder.decode(m.value, "UTF-8")
-                }.getOrDefault(m.value).trim().trimEnd('"', ''', ')', ']', '>')
+                }.getOrDefault(m.value).trim().trimEnd('"', ')', ']', '>')
             }.filter { candidate ->
                 candidate.startsWith("http", ignoreCase = true) && candidate != cur
             }.toList()
