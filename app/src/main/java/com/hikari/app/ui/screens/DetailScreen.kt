@@ -9661,21 +9661,20 @@ private fun sendBatchToIdm(
         return false
     }
 
-    // Multiple episodes: omit data URI so 1DM+ opens its batch grabber/list
-    // instead of treating Intent.data as a single-file download.
-    val urlArray = urls.toTypedArray()
-    val nameArray = fileNames.toTypedArray()
-    val batchIntent = Intent(Intent.ACTION_VIEW).apply {
-        putExtra("url_list", urlArray)
-        putExtra("url_list.filename", nameArray)
-        putExtra("video_list", urlArray)
-        putExtra("video_list.filename", nameArray)
-        putStringArrayListExtra("url_list", ArrayList(urls))
-        putStringArrayListExtra("url_list.filename", ArrayList(fileNames))
+    // Multiple episodes: ACTION_SEND text/plain routes directly to 1DM+'s
+    // single Batch Download / Text Grabber activity (no internal activity chooser)
+    // and parses every URL line in exact order.
+    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_TEXT, urls.joinToString("\n"))
+        putExtra("url_list", urls.toTypedArray())
+        putExtra("url_list.filename", fileNames.toTypedArray())
+        putExtra("video_list", urls.toTypedArray())
+        putExtra("video_list.filename", fileNames.toTypedArray())
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
     for (pkg in pkgs) {
-        val targeted = Intent(batchIntent).setPackage(pkg)
+        val targeted = Intent(sendIntent).setPackage(pkg)
         if (targeted.resolveActivity(context.packageManager) != null) {
             runCatching { context.startActivity(targeted) }.onSuccess { return true }
         }
