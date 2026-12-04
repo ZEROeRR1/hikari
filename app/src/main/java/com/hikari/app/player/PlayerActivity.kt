@@ -20205,14 +20205,72 @@ class PlayerActivity : ComponentActivity() {
      * paused first so the two never talk over each other; the external player
      * starts from the beginning.
      */
+    private fun resolveSingleHubCloudUrl(url: String, headers: Map<String, String>): String {
+        val host = runCatching { android.net.Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
+        if (!host.contains("hubcloud") && !url.contains("hubcloud", ignoreCase = true)) return url
+
+        return runCatching {
+            val reqBuilder = okhttp3.Request.Builder().url(url)
+            headers.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
+            }
+            if (headers.none { it.key.equals("User-Agent", ignoreCase = true) }) {
+                reqBuilder.header("User-Agent", Http.UA)
+            }
+            val probeClient = PlayerHttp.client.newBuilder()
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+            probeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val finalUrl = resp.request.url.toString()
+                if (finalUrl.contains("googleusercontent.com", ignoreCase = true) ||
+                    finalUrl.contains("pixeldrain", ignoreCase = true) ||
+                    finalUrl.substringBefore("?").matches(
+                        Regex(""".*\.(mp4|mkv|mov|webm|m3u8)$""", RegexOption.IGNORE_CASE)
+                    )
+                ) {
+                    return@use finalUrl
+                }
+                val body = resp.body?.string().orEmpty()
+                val directMatch = Regex(
+                    """https?://[^"'\s<>)]+(?:googleusercontent\.com/[^"'\s<>)]+|\.(?:mp4|mkv|mov|webm)(?:\?[^"'\s<>)]*)?)""",
+                    RegexOption.IGNORE_CASE,
+                ).find(body)?.value
+                if (!directMatch.isNullOrBlank()) {
+                    return@use directMatch.replace("&amp;", "&")
+                }
+                val nextPageMatch = Regex(
+                    """https?://[^"'\s<>)]*hubcloud[^"'\s<>)]*(?:/[^"'\s<>)]+|\?id=[^"'\s<>)]+)""",
+                    RegexOption.IGNORE_CASE,
+                ).find(body)?.value
+                if (!nextPageMatch.isNullOrBlank() && nextPageMatch != url) {
+                    val nextUrl = nextPageMatch.replace("&amp;", "&")
+                    val req2 = okhttp3.Request.Builder().url(nextUrl)
+                    headers.forEach { (k, v) ->
+                        if (k.isNotBlank() && v.isNotBlank()) req2.header(k, v)
+                    }
+                    probeClient.newCall(req2.build()).execute().use { resp2 ->
+                        val body2 = resp2.body?.string().orEmpty()
+                        val direct2 = Regex(
+                            """https?://[^"'\s<>)]+(?:googleusercontent\.com/[^"'\s<>)]+|\.(?:mp4|mkv|mov|webm)(?:\?[^"'\s<>)]*)?)""",
+                            RegexOption.IGNORE_CASE,
+                        ).find(body2)?.value
+                        if (!direct2.isNullOrBlank()) return@use direct2.replace("&amp;", "&")
+                    }
+                }
+                url
+            }
+        }.getOrDefault(url)
+    }
+
     private fun openExternalPlayer() {
         val src = sources.getOrNull(currentIndex)
-        val url = src?.url.orEmpty()
-        if (src == null || url.isBlank()) {
+        val rawUrl = src?.url.orEmpty()
+        if (src == null || rawUrl.isBlank()) {
             Toast.makeText(this, I18n.t("Nothing is playing yet"), Toast.LENGTH_SHORT).show()
             return
         }
-        if (src.isTorrent || url.startsWith("magnet:", true)) {
+        if (src.isTorrent || rawUrl.startsWith("magnet:", true)) {
             Toast.makeText(this, I18n.t("Torrents play inside Hikari"), Toast.LENGTH_SHORT).show()
             return
         }
@@ -20220,34 +20278,39 @@ class PlayerActivity : ComponentActivity() {
             Toast.makeText(this, I18n.t("Protected videos play inside Hikari"), Toast.LENGTH_SHORT).show()
             return
         }
-        try {
-            runCatching { player?.pause() }
-            val ext = url.substringBefore('?').substringAfterLast('.', "").lowercase()
-            val mime = when {
-                url.contains(".m3u8", true) -> "application/x-mpegURL"
-                url.contains(".mpd", true) -> "application/dash+xml"
-                ext == "mp4" || ext == "m4v" || ext == "mov" -> "video/mp4"
-                ext == "mkv" -> "video/x-matroska"
-                ext == "avi" -> "video/x-msvideo"
-                ext == "webm" -> "video/webm"
-                else -> "video/*"
+        runCatching { player?.pause() }
+        lifecycleScope.launch {
+            val url = withContext(Dispatchers.IO) {
+                resolveSingleHubCloudUrl(rawUrl, src.headers)
             }
-            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
-                setDataAndType(Uri.parse(url), mime)
-                intent.getStringExtra("title")?.takeIf { it.isNotBlank() }?.let {
-                    putExtra("title", it)
+            try {
+                val ext = url.substringBefore('?').substringAfterLast('.', "").lowercase()
+                val mime = when {
+                    url.contains(".m3u8", true) -> "application/x-mpegURL"
+                    url.contains(".mpd", true) -> "application/dash+xml"
+                    ext == "mp4" || ext == "m4v" || ext == "mov" -> "video/mp4"
+                    ext == "mkv" -> "video/x-matroska"
+                    ext == "avi" -> "video/x-msvideo"
+                    ext == "webm" -> "video/webm"
+                    else -> "video/*"
                 }
-                src.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value
-                    ?.takeIf { it.isNotBlank() }?.let { putExtra("Referer", it) }
-                src.headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
-                    ?.takeIf { it.isNotBlank() }?.let { putExtra("User-Agent", it) }
-                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(url), mime)
+                    intent.getStringExtra("title")?.takeIf { it.isNotBlank() }?.let {
+                        putExtra("title", it)
+                    }
+                    src.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value
+                        ?.takeIf { it.isNotBlank() }?.let { putExtra("Referer", it) }
+                    src.headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
+                        ?.takeIf { it.isNotBlank() }?.let { putExtra("User-Agent", it) }
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+            } catch (e: android.content.ActivityNotFoundException) {
+                Toast.makeText(this@PlayerActivity, I18n.t("No video player is installed for this"), Toast.LENGTH_SHORT).show()
+            } catch (_: Throwable) {
+                Toast.makeText(this@PlayerActivity, I18n.t("Could not open the external player"), Toast.LENGTH_SHORT).show()
             }
-            startActivity(intent)
-        } catch (e: android.content.ActivityNotFoundException) {
-            Toast.makeText(this, I18n.t("No video player is installed for this"), Toast.LENGTH_SHORT).show()
-        } catch (_: Throwable) {
-            Toast.makeText(this, I18n.t("Could not open the external player"), Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -20746,25 +20809,29 @@ class PlayerActivity : ComponentActivity() {
         leaveAfterDownloadPick()
     }
     private fun openInExternalManager() {
-        val src = sources.getOrNull(currentIndex)
-        if (src == null || src.url.isBlank() || src.isTorrent || src.torrentStream) {
+        val rawSrc = sources.getOrNull(currentIndex)
+        if (rawSrc == null || rawSrc.url.isBlank() || rawSrc.isTorrent || rawSrc.torrentStream) {
             leaveAfterDownloadPick()
             return
         }
-        val hasRefererOrOrigin = src.headers.keys.any { k ->
-            k.equals("Referer", ignoreCase = true) || k.equals("Origin", ignoreCase = true)
-        }
-        if (!hasRefererOrOrigin) {
-            launchExternalManagerWithHeaders(src, src.headers)
-            return
-        }
-        val strippedHeaders = src.headers.filterKeys { k ->
-            !k.equals("Referer", ignoreCase = true) && !k.equals("Origin", ignoreCase = true)
-        }
-        // Fast adaptive probe: test if the CDN accepts a 1-byte request without Referer/Origin.
-        // If 200/206 -> send clean headers (avoids 429 rate-limits in 1DM+).
-        // If 401/403 -> keep Referer/Origin so hotlink-protected servers still work.
         lifecycleScope.launch {
+            val resolvedSrc = withContext(Dispatchers.IO) {
+                val unwrapped = resolveSingleHubCloudUrl(rawSrc.url, rawSrc.headers)
+                if (unwrapped != rawSrc.url) rawSrc.copy(url = unwrapped) else rawSrc
+            }
+            val hasRefererOrOrigin = resolvedSrc.headers.keys.any { k ->
+                k.equals("Referer", ignoreCase = true) || k.equals("Origin", ignoreCase = true)
+            }
+            if (!hasRefererOrOrigin) {
+                launchExternalManagerWithHeaders(resolvedSrc, resolvedSrc.headers)
+                return@launch
+            }
+            val strippedHeaders = resolvedSrc.headers.filterKeys { k ->
+                !k.equals("Referer", ignoreCase = true) && !k.equals("Origin", ignoreCase = true)
+            }
+            // Fast adaptive probe: test if the CDN accepts a 1-byte request without Referer/Origin.
+            // If 200/206 -> send clean headers (avoids 429 rate-limits in 1DM+).
+            // If 401/403 -> keep Referer/Origin so hotlink-protected servers still work.
             val chosenHeaders = withTimeoutOrNull(3_000L) {
                 withContext(Dispatchers.IO) {
                     runCatching {
@@ -20773,7 +20840,7 @@ class PlayerActivity : ComponentActivity() {
                             .readTimeout(2_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
                             .build()
                         val reqBuilder = okhttp3.Request.Builder()
-                            .url(src.url)
+                            .url(resolvedSrc.url)
                             .header("Range", "bytes=0-0")
                         strippedHeaders.forEach { (k, v) ->
                             if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
@@ -20782,12 +20849,12 @@ class PlayerActivity : ComponentActivity() {
                             reqBuilder.header("User-Agent", Http.UA)
                         }
                         probeClient.newCall(reqBuilder.build()).execute().use { resp ->
-                            if (resp.code == 401 || resp.code == 403) src.headers else strippedHeaders
+                            if (resp.code == 401 || resp.code == 403) resolvedSrc.headers else strippedHeaders
                         }
                     }.getOrDefault(strippedHeaders)
                 }
             } ?: strippedHeaders
-            launchExternalManagerWithHeaders(src, chosenHeaders)
+            launchExternalManagerWithHeaders(resolvedSrc, chosenHeaders)
         }
     }
 
