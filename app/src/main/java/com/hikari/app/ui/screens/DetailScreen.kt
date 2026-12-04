@@ -9740,7 +9740,7 @@ private fun resolveHubCloudHop(url: String, headers: Map<String, String>): Resol
     fun extractUrlsFromHtml(html: String): Pair<String?, String?> {
         val normalized = html.replace("\\/", "/").replace("&amp;", "&")
         val directRegex = Regex(
-            "https?://[^\"'\s<>()\\]+(?:googleusercontent\\.com/[^\"'\s<>()\\]+|pixeldrain\\.[^/\s\"'<>()\\]+/api/file/[^\"'\s<>()\\]+|\\.(?:mp4|mkv|mov|webm|m3u8|mpd)(?:\\?[^\"'\s<>()\\]*)?)",
+            """https?://[^"'\s<>()\\]+(?:googleusercontent\.com/[^"'\s<>()\\]+|pixeldrain\.[^/\s"'<>()\\]+/api/file/[^"'\s"'<>()\\]+|\.(?:mp4|mkv|mov|webm|m3u8|mpd)(?:\?[^"'\s<>()\\]*)?)""",
             RegexOption.IGNORE_CASE,
         )
         val directHit = directRegex.find(normalized)?.value?.trim()
@@ -9750,7 +9750,7 @@ private fun resolveHubCloudHop(url: String, headers: Map<String, String>): Resol
         }
 
         val candidateRegex = Regex(
-            "https?://[^\"'\s<>()\\]*(?:hubcloud|pixeldrain|workers\\.dev|r2\\.dev|fastdl|cloud|dl|file|get)[^\"'\s<>()\\]*(?:/[^\"'\s<>()\\]+|\\?[^\"'\s<>()\\]+)",
+            """https?://[^"'\s<>()\\]*(?:hubcloud|pixeldrain|workers\.dev|r2\.dev|fastdl|cloud|dl|file|get)[^"'\s<>()\\]*(?:/[^"'\s<>()\\]+|\?[^"'\s<>()\\]+)""",
             RegexOption.IGNORE_CASE,
         )
         val candidates = candidateRegex.findAll(normalized).map { m ->
