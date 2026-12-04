@@ -536,32 +536,63 @@ private fun WebSeekCircleButton(
         contentAlignment = Alignment.Center,
     ) {
         Canvas(modifier = Modifier.size(28.dp)) {
-            val stroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+            val strokePx = 2.dp.toPx()
+            val stroke = Stroke(width = strokePx, cap = StrokeCap.Round)
             val color = Color.White.copy(alpha = 0.92f)
-            if (forward) {
-                drawArc(
-                    color = color,
-                    startAngle = -55f,
-                    sweepAngle = 290f,
-                    useCenter = false,
-                    style = stroke,
-                )
-                val tip = Offset(size.width * 0.86f, size.height * 0.28f)
-                drawLine(color, tip, Offset(tip.x - 5.dp.toPx(), tip.y), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-                drawLine(color, tip, Offset(tip.x, tip.y - 5.dp.toPx()), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-            } else {
-                // Counter-clockwise arc for rewind (-10s)
-                drawArc(
-                    color = color,
-                    startAngle = -125f,
-                    sweepAngle = -290f,
-                    useCenter = false,
-                    style = stroke,
-                )
-                val tip = Offset(size.width * 0.14f, size.height * 0.28f)
-                drawLine(color, tip, Offset(tip.x + 5.dp.toPx(), tip.y), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-                drawLine(color, tip, Offset(tip.x, tip.y - 5.dp.toPx()), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-            }
+            val radius = (size.minDimension - strokePx) / 2f
+            val cx = size.width / 2f
+            val cy = size.height / 2f
+
+            // Leave a clean gap near top-center (-90 deg) and place the arrowhead at the end angle
+            val startAngle = if (forward) -65f else -115f
+            val sweepAngle = if (forward) 300f else -300f
+            val endAngle = startAngle + sweepAngle
+
+            drawArc(
+                color = color,
+                startAngle = startAngle,
+                sweepAngle = sweepAngle,
+                useCenter = false,
+                topLeft = Offset(cx - radius, cy - radius),
+                size = androidx.compose.ui.geometry.Size(radius * 2f, radius * 2f),
+                style = stroke,
+            )
+
+            val endRad = Math.toRadians(endAngle.toDouble())
+            val tip = Offset(
+                x = cx + radius * kotlin.math.cos(endRad).toFloat(),
+                y = cy + radius * kotlin.math.sin(endRad).toFloat(),
+            )
+
+            // Unit tangent along the sweep direction at endAngle:
+            // For +sweep (CW), tangent is (+cos(end + 90), +sin(end + 90)) = (-sin(end), +cos(end))
+            // For -sweep (CCW), tangent is (+sin(end), -cos(end))
+            val dirSign = if (sweepAngle >= 0f) 1f else -1f
+            val tx = -dirSign * kotlin.math.sin(endRad).toFloat()
+            val ty = dirSign * kotlin.math.cos(endRad).toFloat()
+
+            // Back-step along tangent and spread perpendicular to form a clean chevron arrowhead
+            val armLen = 4.5.dp.toPx()
+            val spread = 0.65f
+            val bx = -tx * armLen
+            val by = -ty * armLen
+            val px = -ty * armLen * spread
+            val py = tx * armLen * spread
+
+            drawLine(
+                color = color,
+                start = tip,
+                end = Offset(tip.x + bx + px, tip.y + by + py),
+                strokeWidth = strokePx,
+                cap = StrokeCap.Round,
+            )
+            drawLine(
+                color = color,
+                start = tip,
+                end = Offset(tip.x + bx - px, tip.y + by - py),
+                strokeWidth = strokePx,
+                cap = StrokeCap.Round,
+            )
         }
         Text(
             text = "10",
