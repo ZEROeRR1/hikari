@@ -3471,8 +3471,6 @@ fun DetailScreen(
         showDlAudio = false
         val eps = dlTargets
         if (eps.isEmpty()) return
-        // Auto mode may swap the audio language for an episode the picked
-        // server lacks; otherwise the language is locked (see bestForEpisode).
         val strictAudio = !dlAutoFill
         fun epTag(ep: Episode): String =
             if (ep.season > 1) "S" + ep.season + " E" + ep.number else "E" + ep.number
@@ -3484,7 +3482,6 @@ fun DetailScreen(
                 android.widget.Toast.LENGTH_SHORT
             ).show()
         }
-        // Keep exact episode order for IDM batch; otherwise cached episodes go first.
         val ordered = if (idmBatch) eps else eps.sortedBy { if (dlCache[dlEpKey(it)].isNullOrEmpty()) 1 else 0 }
         scope.launch {
             dlBusy = true
@@ -3525,10 +3522,22 @@ fun DetailScreen(
                     val label = epTag(ep)
                     val isM3u8 = src.isM3u8 || src.url.substringBefore("?").lowercase().contains(".m3u8")
                     if (idmBatch) {
-                        val ext = if (isM3u8) "ts" else "mp4"
+                        val resolvedUrl = resolveHubCloudDirectUrl(src.url, src.headers)
+                        val lowUrl = resolvedUrl.substringBefore("?").lowercase()
+                        val ext = when {
+                            isM3u8 || lowUrl.endsWith(".m3u8") || lowUrl.endsWith(".ts") -> "ts"
+                            lowUrl.endsWith(".mkv") -> "mkv"
+                            lowUrl.endsWith(".mov") -> "mov"
+                            lowUrl.endsWith(".webm") -> "webm"
+                            else -> "mp4"
+                        }
                         val cleanTitle = batchItem.title.replace(Regex("""[\\/:*?"<>|]+"""), "_").trim().ifBlank { "Video" }
-                        idmUrls.add(src.url)
-                        idmNames.add("$cleanTitle $label.$ext")
+                        val epTitlePart = ep.name?.trim()?.takeIf { it.isNotBlank() }
+                            ?.replace(Regex("""[\\/:*?"<>|]+"""), "_")
+                            ?.take(48)
+                        val epNameWithLabel = if (epTitlePart != null) "$label - $epTitlePart" else label
+                        idmUrls.add(resolvedUrl)
+                        idmNames.add("$cleanTitle $epNameWithLabel.$ext")
                         idmHeaders.add(src.headers)
                         done++
                     } else {
@@ -9632,6 +9641,63 @@ private fun MarkChip(
     }
 }
 
+private fun resolveHubCloudDirectUrl(url: String, headers: Map<String, String>): String {
+    val host = runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
+    val needsUnwrap = host.contains("hubcloud") || url.contains("hubcloud", ignoreCase = true)
+    if (!needsUnwrap) return url
+
+    return runCatching {
+        val reqBuilder = okhttp3.Request.Builder().url(url)
+        headers.forEach { (k, v) ->
+            if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
+        }
+        if (headers.none { it.key.equals("User-Agent", ignoreCase = true) }) {
+            reqBuilder.header("User-Agent", com.hikari.app.net.Http.UA)
+        }
+        val client = com.hikari.app.net.PlayerHttp.client.newBuilder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+        client.newCall(reqBuilder.build()).execute().use { resp ->
+            val finalUrl = resp.request.url.toString()
+            if (finalUrl.contains("googleusercontent.com", ignoreCase = true) ||
+                finalUrl.contains("pixeldrain", ignoreCase = true) ||
+                finalUrl.substringBefore("?").matches(Regex(""".*\.(mp4|mkv|mov|webm|m3u8)$""", RegexOption.IGNORE_CASE))
+            ) {
+                return@use finalUrl
+            }
+            val body = resp.body?.string().orEmpty()
+            val directMatch = Regex(
+                """https?://[^"'\s<>)]+(?:googleusercontent\.com/[^"'\s<>)]+|\.(?:mp4|mkv|mov|webm)(?:\?[^"'\s<>)]*)?)""",
+                RegexOption.IGNORE_CASE,
+            ).find(body)?.value
+            if (!directMatch.isNullOrBlank()) {
+                return@use directMatch.replace("&amp;", "&")
+            }
+            val nextPageMatch = Regex(
+                """https?://[^"'\s<>)]*hubcloud[^"'\s<>)]*(?:/[^"'\s<>)]+|\?id=[^"'\s<>)]+)""",
+                RegexOption.IGNORE_CASE,
+            ).find(body)?.value
+            if (!nextPageMatch.isNullOrBlank() && nextPageMatch != url) {
+                val nextUrl = nextPageMatch.replace("&amp;", "&")
+                val req2 = okhttp3.Request.Builder().url(nextUrl)
+                headers.forEach { (k, v) ->
+                    if (k.isNotBlank() && v.isNotBlank()) req2.header(k, v)
+                }
+                client.newCall(req2.build()).execute().use { resp2 ->
+                    val body2 = resp2.body?.string().orEmpty()
+                    val direct2 = Regex(
+                        """https?://[^"'\s<>)]+(?:googleusercontent\.com/[^"'\s<>)]+|\.(?:mp4|mkv|mov|webm)(?:\?[^"'\s<>)]*)?)""",
+                        RegexOption.IGNORE_CASE,
+                    ).find(body2)?.value
+                    if (!direct2.isNullOrBlank()) return@use direct2.replace("&amp;", "&")
+                }
+            }
+            url
+        }
+    }.getOrDefault(url)
+}
+
 private fun sendBatchToIdm(
     context: android.content.Context,
     urls: List<String>,
@@ -9661,22 +9727,56 @@ private fun sendBatchToIdm(
         return false
     }
 
-    // Multiple episodes: ACTION_SEND text/plain routes directly to 1DM+'s
-    // single Batch Download / Text Grabber activity (no internal activity chooser)
-    // and parses every URL line in exact order.
-    val sendIntent = Intent(Intent.ACTION_SEND).apply {
-        type = "text/plain"
-        putExtra(Intent.EXTRA_TEXT, urls.joinToString("\n"))
-        putExtra("url_list", urls.toTypedArray())
-        putExtra("url_list.filename", fileNames.toTypedArray())
-        putExtra("video_list", urls.toTypedArray())
-        putExtra("video_list.filename", fileNames.toTypedArray())
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
+    val urlArray = urls.toTypedArray()
+    val nameArray = fileNames.toTypedArray()
+    val joinedText = urls.joinToString("\n")
+
     for (pkg in pkgs) {
-        val targeted = Intent(sendIntent).setPackage(pkg)
-        if (targeted.resolveActivity(context.packageManager) != null) {
-            runCatching { context.startActivity(targeted) }.onSuccess { return true }
+        // 1. Direct Grabber Activity for batch URL lists / text grabber
+        val grabberComponent = android.content.ComponentName(
+            pkg,
+            "acr.browser.lightning.activity.GrabberActivity",
+        )
+        val grabberViewIntent = Intent(Intent.ACTION_VIEW).apply {
+            component = grabberComponent
+            putExtra("url_list", urlArray)
+            putExtra("url_list.filename", nameArray)
+            putExtra("video_list", urlArray)
+            putExtra("video_list.filename", nameArray)
+            putExtra(Intent.EXTRA_TEXT, joinedText)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (grabberViewIntent.resolveActivity(context.packageManager) != null) {
+            runCatching { context.startActivity(grabberViewIntent) }.onSuccess { return true }
+        }
+
+        val grabberSendIntent = Intent(Intent.ACTION_SEND).apply {
+            component = grabberComponent
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, joinedText)
+            putExtra("url_list", urlArray)
+            putExtra("url_list.filename", nameArray)
+            putExtra("video_list", urlArray)
+            putExtra("video_list.filename", nameArray)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (grabberSendIntent.resolveActivity(context.packageManager) != null) {
+            runCatching { context.startActivity(grabberSendIntent) }.onSuccess { return true }
+        }
+
+        // 2. Fallback to Downloader activity directly without chooser
+        val downloaderIntent = Intent(Intent.ACTION_SEND).apply {
+            component = android.content.ComponentName(pkg, "idm.internet.download.manager.Downloader")
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, joinedText)
+            putExtra("url_list", urlArray)
+            putExtra("url_list.filename", nameArray)
+            putExtra("video_list", urlArray)
+            putExtra("video_list.filename", nameArray)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (downloaderIntent.resolveActivity(context.packageManager) != null) {
+            runCatching { context.startActivity(downloaderIntent) }.onSuccess { return true }
         }
     }
     return false
