@@ -9641,10 +9641,43 @@ private fun MarkChip(
     }
 }
 
+private fun cleanWrappedMediaUrl(rawUrl: String): String {
+    var cur = rawUrl.trim().replace("&amp;", "&")
+    if (cur.isBlank()) return cur
+
+    // Strip wrapper/referrer prefix if a direct video URL (e.g. googleusercontent.com)
+    // is embedded in query/path (such as ...?link=https://video-downloads.googleusercontent.com/...).
+    val embeddedDirect = Regex(
+        """(https?://(?:video-downloads\.googleusercontent\.com|[^"'\s<>?&=]+\.googleusercontent\.com)/[^"'\s<>)]+)""",
+        RegexOption.IGNORE_CASE,
+    ).find(cur)
+    if (embeddedDirect != null) {
+        val candidate = runCatching {
+            java.net.URLDecoder.decode(embeddedDirect.groupValues[1], "UTF-8")
+        }.getOrDefault(embeddedDirect.groupValues[1])
+        if (candidate.startsWith("http", ignoreCase = true)) {
+            cur = candidate
+        }
+    } else {
+        val uri = runCatching { Uri.parse(cur) }.getOrNull()
+        val paramNames = uri?.queryParameterNames.orEmpty()
+        for (p in listOf("link", "url", "dl", "file", "src", "target", "dest")) {
+            val matchName = paramNames.firstOrNull { it.equals(p, ignoreCase = true) } ?: continue
+            val qVal = uri?.getQueryParameter(matchName)?.trim().orEmpty()
+            if (qVal.startsWith("http", ignoreCase = true)) {
+                cur = qVal
+                break
+            }
+        }
+    }
+    return cur
+}
+
 private fun resolveHubCloudDirectUrl(url: String, headers: Map<String, String>): String {
-    val host = runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
-    val needsUnwrap = host.contains("hubcloud") || url.contains("hubcloud", ignoreCase = true)
-    if (!needsUnwrap) return url
+    val preCleaned = cleanWrappedMediaUrl(url)
+    val host = runCatching { Uri.parse(preCleaned).host.orEmpty().lowercase() }.getOrDefault("")
+    val needsUnwrap = host.contains("hubcloud") || preCleaned.contains("hubcloud", ignoreCase = true)
+    if (!needsUnwrap) return preCleaned
 
     return runCatching {
         val reqBuilder = okhttp3.Request.Builder().url(url)
