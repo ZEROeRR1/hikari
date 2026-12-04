@@ -121,6 +121,13 @@ internal fun WebUiPlayerOverlay(
                 )
         )
 
+        val topBadge = st.badge
+            ?.takeIf { b ->
+                val px = b.removeSuffix("p").toIntOrNull()
+                px == null || px >= 360
+            }
+            ?: "Auto"
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -186,12 +193,6 @@ internal fun WebUiPlayerOverlay(
                 }
             }
 
-            val topBadge = st.badge
-                ?.takeIf { b ->
-                    val px = b.removeSuffix("p").toIntOrNull()
-                    px == null || px >= 360
-                }
-                ?: "Auto"
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
