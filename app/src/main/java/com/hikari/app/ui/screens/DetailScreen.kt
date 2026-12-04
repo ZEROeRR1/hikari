@@ -9660,6 +9660,10 @@ private fun cleanWrappedMediaUrl(rawUrl: String): String {
         """https?(?::|%3a)(?:/|%2f){2}[^"'\s<>()]+""",
         RegexOption.IGNORE_CASE,
     )
+    val rawParamRegex = Regex(
+        """[?&](?:link|url|dl|file|src|target|dest|redirect|r)=(https?(?::|%3a)(?:/|%2f){2}[^\s"'<>()]+)""",
+        RegexOption.IGNORE_CASE,
+    )
 
     repeat(3) {
         var next: String? = null
@@ -9676,6 +9680,18 @@ private fun cleanWrappedMediaUrl(rawUrl: String): String {
                 if (decoded.startsWith("http", ignoreCase = true)) {
                     next = decoded
                     break
+                }
+            }
+        }
+
+        if (next == null) {
+            val paramHit = rawParamRegex.find(cur)?.groupValues?.getOrNull(1)?.trim()
+            if (!paramHit.isNullOrBlank()) {
+                val decoded = runCatching {
+                    java.net.URLDecoder.decode(paramHit, "UTF-8")
+                }.getOrDefault(paramHit).trim()
+                if (decoded.startsWith("http", ignoreCase = true) && decoded != cur) {
+                    next = decoded
                 }
             }
         }
@@ -9704,6 +9720,34 @@ private fun cleanWrappedMediaUrl(rawUrl: String): String {
     }
 
     return cur
+}
+
+
+private fun isExpiredPresignedUrl(rawUrl: String): Boolean {
+    return runCatching {
+        val uri = Uri.parse(rawUrl)
+        val nowMs = System.currentTimeMillis()
+        val amzDate = uri.getQueryParameter("X-Amz-Date").orEmpty().trim()
+        val amzExpires = uri.getQueryParameter("X-Amz-Expires")?.trim()?.toLongOrNull()
+        if (amzDate.isNotBlank() && amzExpires != null && amzExpires > 0L) {
+            val fmt = java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", java.util.Locale.US).apply {
+                timeZone = java.util.TimeZone.getTimeZone("UTC")
+            }
+            val signedAtMs = fmt.parse(amzDate)?.time
+            if (signedAtMs != null) {
+                val expMs = signedAtMs + amzExpires * 1000L
+                if (nowMs > expMs) return true
+            }
+        }
+        val expParam = listOf("expires", "exp", "expire", "st", "se").firstNotNullOfOrNull { k ->
+            uri.getQueryParameter(k)?.trim()?.toLongOrNull()
+        }
+        if (expParam != null && expParam > 0L) {
+            val expMs = if (expParam < 10_000_000_000L) expParam * 1000L else expParam
+            if (nowMs > expMs) return true
+        }
+        false
+    }.getOrDefault(false)
 }
 
 private data class ResolvedMediaHop(
