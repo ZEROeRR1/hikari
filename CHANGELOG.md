@@ -5,6 +5,9 @@ All notable changes in this fork (**[ZEROeRR1/hikari](https://github.com/ZEROeRR
 > **Upstream Base:** Based on **[Hikari](https://github.com/codegeasse1/hikari)** (`v0.12.162`) by [codegeasse1](https://github.com/codegeasse1).
 
 ---
+## 1.1.5-fork
+### Added
+- **Beautiful Player UI arrives**
 
 ## 1.1.4-fork
 
