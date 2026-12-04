@@ -13,8 +13,10 @@ object PlayerSkins {
     const val TV = "tv"
     /** Hikari Player skin (same settings, new look). */
     const val TESTING = "testing"
+    /** Web Player skin (frosted glass HUD overlay). */
+    const val WEBUI = "web_ui"
 
-    val ALL = listOf(DEFAULT, MINIMAL, CINEMA, NEON, TV, TESTING)
+    val ALL = listOf(DEFAULT, MINIMAL, CINEMA, NEON, TV, TESTING, WEBUI)
 
     const val FALLBACK = MINIMAL
 
@@ -32,6 +34,7 @@ object PlayerSkins {
         NEON -> "Neon"
         TV -> "TV Player"
         TESTING -> "Hikari Player"
+        WEBUI -> "Web Player"
         else -> "Default"
     }
 
@@ -41,6 +44,7 @@ object PlayerSkins {
         NEON -> "Floating rounded decks with glowing accent edges"
         TV -> "Netflix-style dark controls made for TV remotes and D-pad navigation"
         TESTING -> "Hikari's own player — card chrome in your accent colour"
+        WEBUI -> "Frosted glass HUD — right action rail, green play glow, and finish time"
         else -> "Hikari's curved glass — frosted bars, neon-edged panels"
     }
 
@@ -117,8 +121,6 @@ object PlayerSkins {
         )
 
         TV -> SkinSpec(
-            // TV uses the player's own gradient scrims rather than rectangular
-            // decks. The controls remain visible, but the picture stays dominant.
             topBarBackground = 0,
             bottomBarBackground = 0,
             pillBackground = com.hikari.app.R.drawable.pill_flat_ripple,
@@ -133,9 +135,7 @@ object PlayerSkins {
             topBarPadBottom = 12,
         )
 
-        TESTING -> SkinSpec(
-            // Reference-style test deck: calm dark scrims like TV, but the
-            // centre button is a solid white rounded square (no accent).
+        TESTING, WEBUI -> SkinSpec(
             topBarBackground = 0,
             bottomBarBackground = 0,
             pillBackground = com.hikari.app.R.drawable.pill_flat_ripple,
