@@ -15,8 +15,8 @@ android {
         applicationId = "com.hikari.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 10026
-        versionName = "1.1.4-fork"
+        versionCode = 10031
+        versionName = "1.1.5-fork"
 
         val gitSha = System.getenv("GIT_SHA") ?: "unknown"
         buildConfigField("String", "GIT_SHA", "\"$gitSha\"")
