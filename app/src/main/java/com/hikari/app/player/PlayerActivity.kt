@@ -21017,7 +21017,7 @@ class PlayerActivity : ComponentActivity() {
             val view = android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
                 addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                 // Explicitly clear any referrer / extra-header fields so 1DM+ leaves referrer empty
-                putExtra(android.content.Intent.EXTRA_REFERRER, null as android.os.Parcelable?)
+                removeExtra(android.content.Intent.EXTRA_REFERRER)
                 putExtra(android.content.Intent.EXTRA_REFERRER_NAME, "")
                 putExtra("Referer", "")
                 putExtra("referrer", "")
@@ -21982,4 +21982,3 @@ private const val MAX_RETRY_WINDOW_MS = 15_000L
  *  finishes, servers land), so a count that has not moved for this long is the
  *  frozen "N still searching" that used to sit on screen forever. */
 private const val SEARCH_QUIET_MS = 60_000L
-’
