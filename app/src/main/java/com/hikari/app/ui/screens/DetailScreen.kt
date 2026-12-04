@@ -9660,6 +9660,10 @@ private fun cleanWrappedMediaUrl(rawUrl: String): String {
         """https?(?::|%3a)(?:/|%2f){2}[^"'\s<>()]+""",
         RegexOption.IGNORE_CASE,
     )
+    val rawParamRegex = Regex(
+        """[?&](?:link|url|dl|file|src|target|dest|redirect|r)=(https?(?::|%3a)(?:/|%2f){2}[^&\s"'<>()]+)""",
+        RegexOption.IGNORE_CASE,
+    )
 
     repeat(3) {
         var next: String? = null
@@ -9676,6 +9680,18 @@ private fun cleanWrappedMediaUrl(rawUrl: String): String {
                 if (decoded.startsWith("http", ignoreCase = true)) {
                     next = decoded
                     break
+                }
+            }
+        }
+
+        if (next == null) {
+            val paramHit = rawParamRegex.find(cur)?.groupValues?.getOrNull(1)?.trim()
+            if (!paramHit.isNullOrBlank()) {
+                val decoded = runCatching {
+                    java.net.URLDecoder.decode(paramHit, "UTF-8")
+                }.getOrDefault(paramHit).trim()
+                if (decoded.startsWith("http", ignoreCase = true) && decoded != cur) {
+                    next = decoded
                 }
             }
         }
