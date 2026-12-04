@@ -126,7 +126,7 @@ internal fun WebUiPlayerOverlay(
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -186,7 +186,12 @@ internal fun WebUiPlayerOverlay(
                 }
             }
 
-            val topBadge = st.badge ?: "Auto"
+            val topBadge = st.badge
+                ?.takeIf { b ->
+                    val px = b.removeSuffix("p").toIntOrNull()
+                    px == null || px >= 360
+                }
+                ?: "Auto"
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
@@ -281,7 +286,7 @@ internal fun WebUiPlayerOverlay(
         Column(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .padding(end = 14.dp)
+                .padding(end = 20.dp)
                 .clip(RoundedCornerShape(30.dp))
                 .background(glassSurface)
                 .border(1.dp, glassBorder, RoundedCornerShape(30.dp))
@@ -327,7 +332,7 @@ internal fun WebUiPlayerOverlay(
                 )
             }
 
-            if (hasEpisodes || st.servers.isNotEmpty()) {
+            if (st.servers.isNotEmpty()) {
                 Column(
                     modifier = Modifier
                         .clip(RoundedCornerShape(14.dp))
@@ -358,14 +363,13 @@ internal fun WebUiPlayerOverlay(
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 22.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             val activeQuality = st.qualities.firstOrNull { it.selected }?.label
                 ?.substringBefore(" ")
-                ?: st.badge
-                ?: "Auto"
+                ?: topBadge
             val qualityText = "$activeQuality (Quality)"
 
             val activeAudio = st.audioCurrent?.label?.takeIf {
@@ -476,7 +480,7 @@ internal fun WebUiPlayerOverlay(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(26.dp),
+                        .height(34.dp),
                 )
             }
         }
@@ -545,9 +549,10 @@ private fun WebSeekCircleButton(
                 drawLine(color, tip, Offset(tip.x - 5.dp.toPx(), tip.y), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
                 drawLine(color, tip, Offset(tip.x, tip.y - 5.dp.toPx()), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
             } else {
+                // Counter-clockwise arc for rewind (-10s)
                 drawArc(
                     color = color,
-                    startAngle = 235f,
+                    startAngle = -125f,
                     sweepAngle = -290f,
                     useCenter = false,
                     style = stroke,

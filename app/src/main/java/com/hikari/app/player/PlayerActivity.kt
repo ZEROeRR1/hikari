@@ -4380,6 +4380,12 @@ class PlayerActivity : ComponentActivity() {
     private fun flashUnlockIcon() {
         if (!controlsLocked) return
         val btn = unlockBtn ?: return
+        (btn.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+            val pad = (22f * resources.displayMetrics.density).roundToInt()
+            if (lp.topMargin < pad) lp.topMargin = pad
+            if (lp.marginEnd < pad) lp.marginEnd = pad
+            btn.layoutParams = lp
+        }
         unlockHideTask?.let { unlockHandler.removeCallbacks(it) }
         btn.animate().cancel()
         btn.visibility = View.VISIBLE
