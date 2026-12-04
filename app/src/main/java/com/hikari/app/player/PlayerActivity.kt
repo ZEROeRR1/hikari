@@ -20209,29 +20209,54 @@ class PlayerActivity : ComponentActivity() {
         var cur = rawUrl.trim().replace("&amp;", "&")
         if (cur.isBlank()) return cur
 
-        val embeddedDirect = Regex(
-            """(https?://(?:video-downloads\.googleusercontent\.com|[^"'\s<>?&=]+\.googleusercontent\.com)/[^"'\s<>)]+)""",
+        val queryKeys = listOf("link", "url", "dl", "file", "src", "target", "dest", "redirect", "r")
+        val directUrlRegex = Regex(
+            """https?(?::|%3a)(?:/|%2f){2}[^"'\s<>()]+""",
             RegexOption.IGNORE_CASE,
-        ).find(cur)
-        if (embeddedDirect != null) {
-            val candidate = runCatching {
-                java.net.URLDecoder.decode(embeddedDirect.groupValues[1], "UTF-8")
-            }.getOrDefault(embeddedDirect.groupValues[1])
-            if (candidate.startsWith("http", ignoreCase = true)) {
-                cur = candidate
-            }
-        } else {
+        )
+
+        repeat(3) {
+            var next: String? = null
+
             val uri = runCatching { Uri.parse(cur) }.getOrNull()
             val paramNames = uri?.queryParameterNames.orEmpty()
-            for (p in listOf("link", "url", "dl", "file", "src", "target", "dest")) {
-                val matchName = paramNames.firstOrNull { it.equals(p, ignoreCase = true) } ?: continue
-                val qVal = uri?.getQueryParameter(matchName)?.trim().orEmpty()
-                if (qVal.startsWith("http", ignoreCase = true)) {
-                    cur = qVal
-                    break
+            for (k in queryKeys) {
+                val matchedKey = paramNames.firstOrNull { it.equals(k, ignoreCase = true) } ?: continue
+                val rawVal = uri?.getQueryParameter(matchedKey)?.trim().orEmpty()
+                if (rawVal.isNotBlank()) {
+                    val decoded = runCatching {
+                        java.net.URLDecoder.decode(rawVal, "UTF-8")
+                    }.getOrDefault(rawVal).trim()
+                    if (decoded.startsWith("http", ignoreCase = true)) {
+                        next = decoded
+                        break
+                    }
                 }
             }
+
+            if (next == null) {
+                val matches = directUrlRegex.findAll(cur).map { m ->
+                    runCatching {
+                        java.net.URLDecoder.decode(m.value, "UTF-8")
+                    }.getOrDefault(m.value).trim().trimEnd('"', ''', ')', ']', '>')
+                }.filter { candidate ->
+                    candidate.startsWith("http", ignoreCase = true) && candidate != cur
+                }.toList()
+
+                next = matches.lastOrNull { cand ->
+                    val low = cand.lowercase()
+                    low.contains("googleusercontent.com") ||
+                        low.contains("video-downloads") ||
+                        low.substringBefore("?").matches(
+                            Regex(""".*\.(mp4|mkv|mov|webm|m3u8|mpd|avi|ts)$""", RegexOption.IGNORE_CASE)
+                        )
+                } ?: matches.lastOrNull()
+            }
+
+            if (next.isNullOrBlank() || next == cur) return cur
+            cur = next.replace("&amp;", "&")
         }
+
         return cur
     }
 
@@ -20241,7 +20266,7 @@ class PlayerActivity : ComponentActivity() {
         if (!host.contains("hubcloud") && !preCleaned.contains("hubcloud", ignoreCase = true)) return preCleaned
 
         return runCatching {
-            val reqBuilder = okhttp3.Request.Builder().url(url)
+            val reqBuilder = okhttp3.Request.Builder().url(preCleaned)
             headers.forEach { (k, v) ->
                 if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
             }
