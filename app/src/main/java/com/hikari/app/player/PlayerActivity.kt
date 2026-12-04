@@ -1364,6 +1364,7 @@ class PlayerActivity : ComponentActivity() {
      *  (option key → live track group/index or server index) rebuilt with
      *  every state poll, and the last good state for a failed poll. */
     private var testingOverlay: ComposeView? = null
+    private var webUiOverlay: ComposeView? = null
     private var testingActionsCached: TActions? = null
     private val testingQualityTargets = HashMap<Int, Pair<Tracks.Group, Int>>()
     private val testingAudioTargets = HashMap<Int, Pair<Tracks.Group, Int>>()
@@ -2597,7 +2598,7 @@ class PlayerActivity : ComponentActivity() {
         playerView?.setControllerVisibilityListener(object : PlayerView.ControllerVisibilityListener {
             override fun onVisibilityChanged(visibility: Int) {
                 controllerVisible = visibility == View.VISIBLE
-                if (controllerVisible && isTestingSkin()) {
+                if (controllerVisible && (isTestingSkin() || isWebUiSkin())) {
                     testingLastShownMs = android.os.SystemClock.uptimeMillis()
                 }
                 syncTestingOverlay()
@@ -4379,6 +4380,12 @@ class PlayerActivity : ComponentActivity() {
     private fun flashUnlockIcon() {
         if (!controlsLocked) return
         val btn = unlockBtn ?: return
+        (btn.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+            val pad = (22f * resources.displayMetrics.density).roundToInt()
+            if (lp.topMargin < pad) lp.topMargin = pad
+            if (lp.marginEnd < pad) lp.marginEnd = pad
+            btn.layoutParams = lp
+        }
         unlockHideTask?.let { unlockHandler.removeCallbacks(it) }
         btn.animate().cancel()
         btn.visibility = View.VISIBLE
@@ -4879,7 +4886,7 @@ class PlayerActivity : ComponentActivity() {
         if (holdingFast || controlsLocked) return
         val pv = playerView ?: return
         // Testing blink guard: a show's own gesture tail must not hide it.
-        if (isTestingSkin() && !inPip && controllerVisible &&
+        if ((isTestingSkin() || isWebUiSkin()) && !inPip && controllerVisible &&
             android.os.SystemClock.uptimeMillis() - testingLastShownMs < 600
         ) {
             pokeTesting()
@@ -16742,6 +16749,7 @@ class PlayerActivity : ComponentActivity() {
     // pokes the controller to restart its hide countdown.
 
     private fun isTestingSkin(): Boolean = PlayerSkins.normalize(skin) == PlayerSkins.TESTING
+    private fun isWebUiSkin(): Boolean = PlayerSkins.normalize(skin) == PlayerSkins.WEBUI
 
     private fun setClassicChromeVisible(v: Boolean) {
         val vis = if (v) View.VISIBLE else View.GONE
@@ -16756,17 +16764,21 @@ class PlayerActivity : ComponentActivity() {
 
     private fun syncTestingOverlay() {
         val testing = isTestingSkin() && !inPip
-        setClassicChromeVisible(!testing)
-        // Testing panel hides after 5s of no touch (classic stays 3s);
-        // every touch re-arms it via dispatchTouchEvent + pokeTesting.
-        playerView?.controllerShowTimeoutMs = if (testing) 5000 else 3000
+        val webUi = isWebUiSkin() && !inPip
+        setClassicChromeVisible(!testing && !webUi)
+        playerView?.controllerShowTimeoutMs = if (testing || webUi) 5000 else 3000
         testingOverlay?.visibility =
             if (testing && controllerVisible && !controlsLocked) View.VISIBLE else View.GONE
+        webUiOverlay?.visibility =
+            if (webUi && controllerVisible && !controlsLocked) View.VISIBLE else View.GONE
     }
 
     private fun setupTestingOverlay() {
         val content = findViewById<ViewGroup>(android.R.id.content) ?: return
         val root = (content.getChildAt(0) as? ViewGroup) ?: content
+        val cover = (0 until root.childCount).firstOrNull { root.getChildAt(it)?.id == R.id.loading_banner }
+        val insertIdx = (cover ?: (root.childCount - 1).coerceAtLeast(0))
+
         val cv = ComposeView(this)
         cv.visibility = View.GONE
         cv.setContent {
@@ -16774,25 +16786,50 @@ class PlayerActivity : ComponentActivity() {
                 TestingPlayerOverlay(::testingState, testingActions())
             }
         }
-        // Below the loading cover, error panel and unlock button: those stay
-        // on top of the Testing chrome the way they sit above the classic one.
-        val cover = (0 until root.childCount).firstOrNull { root.getChildAt(it)?.id == R.id.loading_banner }
         root.addView(
             cv,
-            (cover ?: (root.childCount - 1).coerceAtLeast(0)),
+            insertIdx,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
         testingOverlay = cv
+
+        val webCv = ComposeView(this)
+        webCv.visibility = View.GONE
+        webCv.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                WebUiPlayerOverlay(
+                    stateProvider = ::testingState,
+                    actions = testingActions(),
+                    onOpenServers = { showSourcesDialog() },
+                    onOpenEpisodes = { showEpisodesDialog() },
+                    onOpenQuality = { showQualityDialog() },
+                    onOpenAudio = { showAudioDialog() },
+                    onOpenSubs = { showSubsDialog() },
+                    onOpenSettings = { findViewById<TextView>(R.id.options_btn)?.performClick() },
+                    onCycleResize = { cycleResize() },
+                    hasEpisodes = favouriteItem != null && favouriteItem?.type != MediaType.MOVIE,
+                )
+            }
+        }
+        root.addView(
+            webCv,
+            insertIdx,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        webUiOverlay = webCv
         syncTestingOverlay()
     }
 
     /** Keeps the Testing overlay up while it is being used: showing the
      *  controller restarts its hide countdown (5s on Testing, 3s classic). */
     private fun pokeTesting() {
-        if (isTestingSkin() && !inPip) {
+        if ((isTestingSkin() || isWebUiSkin()) && !inPip) {
             playerView?.controllerShowTimeoutMs = 5000
             playerView?.showController()
         }
