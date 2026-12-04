@@ -3522,8 +3522,7 @@ fun DetailScreen(
                     val label = epTag(ep)
                     val isM3u8 = src.isM3u8 || src.url.substringBefore("?").lowercase().contains(".m3u8")
                     if (idmBatch) {
-                        val resolvedHop = resolveHubCloudHop(src.url, src.headers)
-                        val resolvedUrl = resolvedHop.url
+                        val resolvedUrl = resolveHubCloudDirectUrl(src.url, src.headers)
                         val lowUrl = resolvedUrl.substringBefore("?").lowercase()
                         val ext = when {
                             isM3u8 || lowUrl.endsWith(".m3u8") || lowUrl.endsWith(".ts") -> "ts"
@@ -3537,18 +3536,9 @@ fun DetailScreen(
                             ?.replace(Regex("""[\\/:*?"<>|]+"""), "_")
                             ?.take(48)
                         val epNameWithLabel = if (epTitlePart != null) "$label - $epTitlePart" else label
-                        val cleanIdmHeaders = if (resolvedHop.foundMedia && resolvedHop.hop >= 2) {
-                            src.headers.filterKeys { k ->
-                                !k.equals("Referer", ignoreCase = true) &&
-                                    !k.equals("Referrer", ignoreCase = true) &&
-                                    !k.equals("Origin", ignoreCase = true)
-                            }
-                        } else {
-                            src.headers
-                        }
                         idmUrls.add(resolvedUrl)
                         idmNames.add("$cleanTitle $epNameWithLabel.$ext")
-                        idmHeaders.add(cleanIdmHeaders)
+                        idmHeaders.add(src.headers)
                         done++
                     } else {
                         val epKey = ep.id.ifBlank { "s" + ep.season + "e" + ep.number }
@@ -9651,189 +9641,63 @@ private fun MarkChip(
     }
 }
 
-private fun cleanWrappedMediaUrl(rawUrl: String): String {
-    var cur = rawUrl.trim().replace("&amp;", "&")
-    if (cur.isBlank()) return cur
-
-    val queryKeys = listOf("link", "url", "dl", "file", "src", "target", "dest", "redirect", "r")
-    val directUrlRegex = Regex(
-        """https?(?::|%3a)(?:/|%2f){2}[^"'\s<>()]+""",
-        RegexOption.IGNORE_CASE,
-    )
-    val rawParamRegex = Regex(
-        """[?&](?:link|url|dl|file|src|target|dest|redirect|r)=(https?(?::|%3a)(?:/|%2f){2}[^\s"'<>()]+)""",
-        RegexOption.IGNORE_CASE,
-    )
-
-    repeat(3) {
-        var next: String? = null
-
-        val uri = runCatching { Uri.parse(cur) }.getOrNull()
-        val paramNames = uri?.queryParameterNames.orEmpty()
-        for (k in queryKeys) {
-            val matchedKey = paramNames.firstOrNull { it.equals(k, ignoreCase = true) } ?: continue
-            val rawVal = uri?.getQueryParameter(matchedKey)?.trim().orEmpty()
-            if (rawVal.isNotBlank()) {
-                val decoded = runCatching {
-                    java.net.URLDecoder.decode(rawVal, "UTF-8")
-                }.getOrDefault(rawVal).trim()
-                if (decoded.startsWith("http", ignoreCase = true)) {
-                    next = decoded
-                    break
-                }
-            }
-        }
-
-        if (next == null) {
-            val paramHit = rawParamRegex.find(cur)?.groupValues?.getOrNull(1)?.trim()
-            if (!paramHit.isNullOrBlank()) {
-                val decoded = runCatching {
-                    java.net.URLDecoder.decode(paramHit, "UTF-8")
-                }.getOrDefault(paramHit).trim()
-                if (decoded.startsWith("http", ignoreCase = true) && decoded != cur) {
-                    next = decoded
-                }
-            }
-        }
-
-        if (next == null) {
-            val matches = directUrlRegex.findAll(cur).map { m ->
-                runCatching {
-                    java.net.URLDecoder.decode(m.value, "UTF-8")
-                }.getOrDefault(m.value).trim().trimEnd('"', ')', ']', '>')
-            }.filter { candidate ->
-                candidate.startsWith("http", ignoreCase = true) && candidate != cur
-            }.toList()
-
-            next = matches.lastOrNull { cand ->
-                val low = cand.lowercase()
-                low.contains("googleusercontent.com") ||
-                    low.contains("video-downloads") ||
-                    low.substringBefore("?").matches(
-                        Regex(""".*\.(mp4|mkv|mov|webm|m3u8|mpd|avi|ts)$""", RegexOption.IGNORE_CASE)
-                    )
-            } ?: matches.lastOrNull()
-        }
-
-        if (next.isNullOrBlank() || next == cur) return cur
-        cur = next.replace("&amp;", "&")
-    }
-
-    return cur
-}
-
-private data class ResolvedMediaHop(
-    val url: String,
-    val hop: Int,
-    val foundMedia: Boolean,
-)
-
-private fun resolveHubCloudHop(url: String, headers: Map<String, String>): ResolvedMediaHop {
-    val preCleaned = cleanWrappedMediaUrl(url)
-    val preCleanedChanged = preCleaned != url.trim().replace("&amp;", "&")
-    val host = runCatching { Uri.parse(preCleaned).host.orEmpty().lowercase() }.getOrDefault("")
-
-    fun isDirectMediaUrl(u: String): Boolean {
-        val low = u.lowercase()
-        if (low.contains("googleusercontent.com") ||
-            low.contains("video-downloads") ||
-            low.contains("pixeldrain.dev/api/file") ||
-            low.contains("pixeldrain.com/api/file")
-        ) return true
-        val cleanPath = low.substringBefore("?")
-        return cleanPath.matches(Regex(".*\\.(mp4|mkv|mov|webm|m3u8|mpd|avi|ts)$", RegexOption.IGNORE_CASE))
-    }
-
-    if (isDirectMediaUrl(preCleaned)) {
-        return ResolvedMediaHop(url = preCleaned, hop = if (preCleanedChanged) 2 else 1, foundMedia = true)
-    }
-
-    val needsUnwrap = host.contains("hubcloud") || preCleaned.contains("hubcloud", ignoreCase = true)
-    if (!needsUnwrap) {
-        return ResolvedMediaHop(url = preCleaned, hop = if (preCleanedChanged) 2 else 1, foundMedia = preCleanedChanged)
-    }
-
-    fun extractUrlsFromHtml(html: String): Pair<String?, String?> {
-        val normalized = html.replace("\\/", "/").replace("&amp;", "&")
-        val directRegex = Regex(
-            """https?://[^"'\s<>()\\]+(?:googleusercontent\.com/[^"'\s<>()\\]+|pixeldrain\.[^/\s"'<>()\\]+/api/file/[^"'\s"'<>()\\]+|\.(?:mp4|mkv|mov|webm|m3u8|mpd)(?:\?[^"'\s<>()\\]*)?)""",
-            RegexOption.IGNORE_CASE,
-        )
-        val directHit = directRegex.find(normalized)?.value?.trim()
-            ?.trimEnd('"', '\'', ')', ']', '>', ';', ',')
-        if (!directHit.isNullOrBlank() && isDirectMediaUrl(directHit)) {
-            return directHit to null
-        }
-
-        val candidateRegex = Regex(
-            """https?://[^"'\s<>()\\]*(?:hubcloud|pixeldrain|workers\.dev|r2\.dev|fastdl|cloud|dl|file|get)[^"'\s<>()\\]*(?:/[^"'\s<>()\\]+|\?[^"'\s<>()\\]+)""",
-            RegexOption.IGNORE_CASE,
-        )
-        val candidates = candidateRegex.findAll(normalized).map { m ->
-            m.value.trim().trimEnd('"', '\'', ')', ']', '>', ';', ',')
-        }.filter { c ->
-            c.startsWith("http", ignoreCase = true) &&
-                !c.endsWith(".css", ignoreCase = true) &&
-                !c.endsWith(".js", ignoreCase = true) &&
-                !c.endsWith(".png", ignoreCase = true) &&
-                !c.endsWith(".jpg", ignoreCase = true) &&
-                !c.endsWith(".jpeg", ignoreCase = true) &&
-                !c.endsWith(".svg", ignoreCase = true) &&
-                !c.endsWith(".ico", ignoreCase = true)
-        }.toList()
-
-        val mediaCandidate = candidates.firstOrNull { isDirectMediaUrl(it) }
-        if (mediaCandidate != null) return mediaCandidate to null
-        val nextHop = candidates.firstOrNull { it != preCleaned && it != url }
-        return null to nextHop
-    }
+private fun resolveHubCloudDirectUrl(url: String, headers: Map<String, String>): String {
+    val host = runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
+    val needsUnwrap = host.contains("hubcloud") || url.contains("hubcloud", ignoreCase = true)
+    if (!needsUnwrap) return url
 
     return runCatching {
-        val probeClient = com.hikari.app.net.PlayerHttp.client.newBuilder()
+        val reqBuilder = okhttp3.Request.Builder().url(url)
+        headers.forEach { (k, v) ->
+            if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
+        }
+        if (headers.none { it.key.equals("User-Agent", ignoreCase = true) }) {
+            reqBuilder.header("User-Agent", com.hikari.app.net.Http.UA)
+        }
+        val client = com.hikari.app.net.PlayerHttp.client.newBuilder()
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
-
-        var currentTarget = preCleaned
-        val visited = HashSet<String>()
-        for (hopIndex in 1..3) {
-            if (!visited.add(currentTarget)) break
-            val rb = okhttp3.Request.Builder().url(currentTarget)
-            headers.forEach { (k, v) ->
-                if (k.isNotBlank() && v.isNotBlank()) rb.header(k, v)
+        client.newCall(reqBuilder.build()).execute().use { resp ->
+            val finalUrl = resp.request.url.toString()
+            if (finalUrl.contains("googleusercontent.com", ignoreCase = true) ||
+                finalUrl.contains("pixeldrain", ignoreCase = true) ||
+                finalUrl.substringBefore("?").matches(Regex(""".*\.(mp4|mkv|mov|webm|m3u8)$""", RegexOption.IGNORE_CASE))
+            ) {
+                return@use finalUrl
             }
-            if (headers.none { it.key.equals("User-Agent", ignoreCase = true) }) {
-                rb.header("User-Agent", com.hikari.app.net.Http.UA)
+            val body = resp.body?.string().orEmpty()
+            val directMatch = Regex(
+                """https?://[^"'\s<>)]+(?:googleusercontent\.com/[^"'\s<>)]+|\.(?:mp4|mkv|mov|webm)(?:\?[^"'\s<>)]*)?)""",
+                RegexOption.IGNORE_CASE,
+            ).find(body)?.value
+            if (!directMatch.isNullOrBlank()) {
+                return@use directMatch.replace("&amp;", "&")
             }
-            probeClient.newCall(rb.build()).execute().use { resp ->
-                val finalUrl = resp.request.url.toString()
-                val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                val isMediaResponse = isDirectMediaUrl(finalUrl) ||
-                    contentType.startsWith("video/") ||
-                    contentType.startsWith("audio/") ||
-                    contentType.contains("mpegurl") ||
-                    contentType.contains("dash+xml") ||
-                    contentType.contains("octet-stream")
-                if (isMediaResponse) {
-                    // Abort remaining hops immediately as soon as media is found
-                    return@runCatching ResolvedMediaHop(url = finalUrl, hop = hopIndex, foundMedia = true)
+            val nextPageMatch = Regex(
+                """https?://[^"'\s<>)]*hubcloud[^"'\s<>)]*(?:/[^"'\s<>)]+|\?id=[^"'\s<>)]+)""",
+                RegexOption.IGNORE_CASE,
+            ).find(body)?.value
+            if (!nextPageMatch.isNullOrBlank() && nextPageMatch != url) {
+                val nextUrl = nextPageMatch.replace("&amp;", "&")
+                val req2 = okhttp3.Request.Builder().url(nextUrl)
+                headers.forEach { (k, v) ->
+                    if (k.isNotBlank() && v.isNotBlank()) req2.header(k, v)
                 }
-                val body = resp.body?.string().orEmpty()
-                val (directMedia, nextHopUrl) = extractUrlsFromHtml(body)
-                if (!directMedia.isNullOrBlank()) {
-                    // Media URL extracted on this hop -> abort remaining hops immediately
-                    val mediaHop = (hopIndex + 1).coerceAtMost(3)
-                    return@runCatching ResolvedMediaHop(url = directMedia, hop = mediaHop, foundMedia = true)
+                client.newCall(req2.build()).execute().use { resp2 ->
+                    val body2 = resp2.body?.string().orEmpty()
+                    val direct2 = Regex(
+                        """https?://[^"'\s<>)]+(?:googleusercontent\.com/[^"'\s<>)]+|\.(?:mp4|mkv|mov|webm)(?:\?[^"'\s<>)]*)?)""",
+                        RegexOption.IGNORE_CASE,
+                    ).find(body2)?.value
+                    if (!direct2.isNullOrBlank()) return@use direct2.replace("&amp;", "&")
                 }
-                if (nextHopUrl.isNullOrBlank()) {
-                    return@runCatching ResolvedMediaHop(url = preCleaned, hop = hopIndex, foundMedia = false)
-                }
-                currentTarget = nextHopUrl
             }
+            url
         }
-        ResolvedMediaHop(url = preCleaned, hop = 1, foundMedia = false)
-    }.getOrDefault(ResolvedMediaHop(url = preCleaned, hop = 1, foundMedia = false))
+    }.getOrDefault(url)
 }
+
 private fun sendBatchToIdm(
     context: android.content.Context,
     urls: List<String>,
@@ -9847,15 +9711,7 @@ private fun sendBatchToIdm(
         val firstUri = runCatching { Uri.parse(urls.first()) }.getOrNull() ?: return false
         val singleIntent = Intent(Intent.ACTION_VIEW, firstUri).apply {
             putExtra("filename", fileNames.first())
-            removeExtra(Intent.EXTRA_REFERRER)
-            putExtra(Intent.EXTRA_REFERRER_NAME, "")
-            putExtra("Referer", "")
-            putExtra("referrer", "")
-            headersList.firstOrNull()?.filterKeys { k ->
-                !k.equals("Referer", ignoreCase = true) &&
-                    !k.equals("Referrer", ignoreCase = true) &&
-                    !k.equals("Origin", ignoreCase = true)
-            }?.takeIf { it.isNotEmpty() }?.let { hdrs ->
+            headersList.firstOrNull()?.takeIf { it.isNotEmpty() }?.let { hdrs ->
                 val flat = ArrayList<String>(hdrs.size * 2)
                 hdrs.forEach { (k, v) -> flat.add(k); flat.add(v) }
                 putExtra("android.media.intent.extra.HTTP_HEADERS", flat.toTypedArray())
