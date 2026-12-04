@@ -3459,7 +3459,14 @@ fun DetailScreen(
             ?: usable.firstOrNull { normDlName(it.name) == normDlName(srv.name) }
             ?: usable[0]
     }
-    fun startBatchDownload(srv: StreamSource, kind: com.hikari.app.download.DownloadKind, preferredHeight: Int, preferredBandwidth: Long, preferredAudio: String = "") {
+    fun startBatchDownload(
+        srv: StreamSource,
+        kind: com.hikari.app.download.DownloadKind,
+        preferredHeight: Int,
+        preferredBandwidth: Long,
+        preferredAudio: String = "",
+        idmBatch: Boolean = false,
+    ) {
         showDlDest = false
         showDlAudio = false
         val eps = dlTargets
@@ -3469,41 +3476,38 @@ fun DetailScreen(
         val strictAudio = !dlAutoFill
         fun epTag(ep: Episode): String =
             if (ep.season > 1) "S" + ep.season + " E" + ep.number else "E" + ep.number
-        runCatching { android.widget.Toast.makeText(context, "Queueing " + eps.size + " episodes\u2026 see Downloads to manage them.", android.widget.Toast.LENGTH_SHORT).show() }
-        // Episodes whose servers are already known go first, so one episode
-        // with no server can never hold up the ones that have one. (Stable
-        // sort: the original order is kept inside each group.)
-        val ordered = eps.sortedBy { if (dlCache[dlEpKey(it)].isNullOrEmpty()) 1 else 0 }
+        runCatching {
+            android.widget.Toast.makeText(
+                context,
+                if (idmBatch) "Preparing " + eps.size + " episodes for IDM\u2026"
+                else "Queueing " + eps.size + " episodes\u2026 see Downloads to manage them.",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+        }
+        // Keep exact episode order for IDM batch; otherwise cached episodes go first.
+        val ordered = if (idmBatch) eps else eps.sortedBy { if (dlCache[dlEpKey(it)].isNullOrEmpty()) 1 else 0 }
         scope.launch {
             dlBusy = true
             var done = 0
             val failedEps = ArrayList<Pair<Int, Int>>()
             val swappedEps = ArrayList<Pair<Int, Int>>()
+            val idmUrls = ArrayList<String>(ordered.size)
+            val idmNames = ArrayList<String>(ordered.size)
             try {
                 for (ep in ordered) {
-                    // The picker's own answers first: reuse the cached per-episode
-                    // servers so a picked entry can never miss just because the
-                    // second search timed out.
                     val epCacheKey = dlEpKey(ep)
                     var servers = dlCache[epCacheKey]?.filter { s -> BatchServerPlanner.isDownloadable(s) }.orEmpty()
-                    // An episode the picker already searched (and found nothing
-                    // for) is not searched again: the picker told the user it
-                    // is unavailable, and a second 100 s sweep per missing
-                    // episode is what used to stall the whole queue. Only an
-                    // episode the picker never reached (search stopped early)
-                    // pays for a fresh lookup, with the same fallbacks.
                     if (servers.isEmpty() && epCacheKey !in dlSwept) {
                         servers = runCatching { vm.serversForBatch(batchItem, ep, dlOriginOnly) }.getOrDefault(emptyList())
-                        if (servers.isEmpty()) {
-                            runCatching { delay(1500L) }
-                            servers = runCatching { vm.serversForBatch(batchItem, ep, dlOriginOnly) }.getOrDefault(emptyList())
-                        }
-                        if (servers.isEmpty() && dlOriginOnly) {
-                            // Origin-only scope found nothing for this episode: fall
-                            // back to the all-extensions sweep before giving up, so
-                            // one missing title doesn't sink the batch.
-                            runCatching { com.hikari.app.data.Logs.log("Download", "batch origin-only empty \u2014 sweeping all extensions") }
-                            servers = runCatching { vm.serversForBatch(batchItem, ep, false) }.getOrDefault(emptyList())
+                        if (!idmBatch) {
+                            if (servers.isEmpty()) {
+                                runCatching { delay(1500L) }
+                                servers = runCatching { vm.serversForBatch(batchItem, ep, dlOriginOnly) }.getOrDefault(emptyList())
+                            }
+                            if (servers.isEmpty() && dlOriginOnly) {
+                                runCatching { com.hikari.app.data.Logs.log("Download", "batch origin-only empty \u2014 sweeping all extensions") }
+                                servers = runCatching { vm.serversForBatch(batchItem, ep, false) }.getOrDefault(emptyList())
+                            }
                         }
                         if (servers.isNotEmpty()) dlCache[epCacheKey] = servers
                     }
@@ -3511,9 +3515,6 @@ fun DetailScreen(
                         failedEps.add(ep.season to ep.number)
                         continue
                     }
-                    // Strict per-episode match: same server, then same-named
-                    // mirror, then another server with the SAME audio. Never a
-                    // random server (that was the silent Hindi -> English swap).
                     val src = BatchServerPlanner.bestForEpisode(servers, srv, strictAudio)
                     if (src == null) {
                         failedEps.add(ep.season to ep.number)
@@ -3521,35 +3522,67 @@ fun DetailScreen(
                     }
                     if (!BatchServerPlanner.sameServer(src, srv)) swappedEps.add(ep.season to ep.number)
                     val label = epTag(ep)
-                    val epKey = ep.id.ifBlank { "s" + ep.season + "e" + ep.number }
-                    val task = com.hikari.app.download.DownloadTask(
-                        id = com.hikari.app.download.DownloadTask.idFor(batchItem.providerId.ifBlank { "detail" }, batchItem.id, epKey, kind),
-                        title = batchItem.title.ifBlank { "Video" },
-                        episodeLabel = label,
-                        poster = batchItem.posterUrl,
-                        providerId = batchItem.providerId,
-                        mediaId = batchItem.id,
-                        episodeId = ep.id,
-                        sourceName = src.name,
-                        url = src.url,
-                        headers = src.headers,
-                        isM3u8 = src.isM3u8 || src.url.substringBefore("?").lowercase().contains(".m3u8"),
-                        subtitles = src.subtitles,
-                        preferredHeight = preferredHeight,
-                        preferredBandwidth = preferredBandwidth,
-                        preferredAudio = preferredAudio,
-                        kind = kind,
-                        status = com.hikari.app.download.DownloadStatus.QUEUED,
-                        createdAt = System.currentTimeMillis()
-                    )
-                    // enqueue() posts to its own scope and never throws
-                    // synchronously, so the count is gated on the handover -
-                    // and every skip is named, never silent.
-                    if (runCatching { com.hikari.app.download.DownloadsRepository.enqueue(context, task) }.isSuccess) done++
-                    else failedEps.add(ep.season to ep.number)
+                    val isM3u8 = src.isM3u8 || src.url.substringBefore("?").lowercase().contains(".m3u8")
+                    if (idmBatch) {
+                        val ext = if (isM3u8) "ts" else "mp4"
+                        val cleanTitle = batchItem.title.replace(Regex("""[\\/:*?"<>|]+"""), "_").trim().ifBlank { "Video" }
+                        idmUrls.add(src.url)
+                        idmNames.add("$cleanTitle $label.$ext")
+                        done++
+                    } else {
+                        val epKey = ep.id.ifBlank { "s" + ep.season + "e" + ep.number }
+                        val task = com.hikari.app.download.DownloadTask(
+                            id = com.hikari.app.download.DownloadTask.idFor(batchItem.providerId.ifBlank { "detail" }, batchItem.id, epKey, kind),
+                            title = batchItem.title.ifBlank { "Video" },
+                            episodeLabel = label,
+                            poster = batchItem.posterUrl,
+                            providerId = batchItem.providerId,
+                            mediaId = batchItem.id,
+                            episodeId = ep.id,
+                            sourceName = src.name,
+                            url = src.url,
+                            headers = src.headers,
+                            isM3u8 = isM3u8,
+                            subtitles = src.subtitles,
+                            preferredHeight = preferredHeight,
+                            preferredBandwidth = preferredBandwidth,
+                            preferredAudio = preferredAudio,
+                            kind = kind,
+                            status = com.hikari.app.download.DownloadStatus.QUEUED,
+                            createdAt = System.currentTimeMillis()
+                        )
+                        if (runCatching { com.hikari.app.download.DownloadsRepository.enqueue(context, task) }.isSuccess) done++
+                        else failedEps.add(ep.season to ep.number)
+                    }
                 }
             } finally {
                 dlBusy = false
+            }
+            if (idmBatch) {
+                val failedTxt = BatchServerPlanner.compactEpisodes(failedEps)
+                if (idmUrls.isEmpty()) {
+                    runCatching {
+                        android.widget.Toast.makeText(
+                            context,
+                            "No episodes could be sent" + (if (failedEps.isNotEmpty()) " \u2014 no matching server for " + failedTxt + "." else "."),
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    return@launch
+                }
+                val opened = withContext(Dispatchers.Main) {
+                    sendBatchToIdm(context, idmUrls, idmNames)
+                }
+                runCatching {
+                    android.widget.Toast.makeText(
+                        context,
+                        if (!opened) "IDM is not installed on this device."
+                        else if (failedEps.isEmpty()) "Sent " + done + " episode" + (if (done == 1) "" else "s") + " to IDM."
+                        else "Sent " + done + " of " + eps.size + " to IDM \u2014 not available: " + failedTxt + ".",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                }
+                return@launch
             }
             val failedTxt = BatchServerPlanner.compactEpisodes(failedEps)
             val swappedTxt = BatchServerPlanner.compactEpisodes(swappedEps)
@@ -3981,15 +4014,31 @@ fun DetailScreen(
                     label = tr("Phone storage"),
                     supporting = tr("Saved to your device's Downloads folder"),
                 ),
+                ChoiceItem(
+                    key = "idm",
+                    label = tr("IDM"),
+                    supporting = tr("Send all chosen episodes to IDM at once"),
+                ),
             ),
             selectedKey = null,
             onPick = { key ->
                 if (pending != null) {
-                    askBatchQuality(
-                        pending,
-                        if (key == "phone") com.hikari.app.download.DownloadKind.EXPORT
-                        else com.hikari.app.download.DownloadKind.OFFLINE,
-                    )
+                    if (key == "idm") {
+                        startBatchDownload(
+                            srv = pending,
+                            kind = com.hikari.app.download.DownloadKind.EXPORT,
+                            preferredHeight = 0,
+                            preferredBandwidth = 0L,
+                            preferredAudio = "",
+                            idmBatch = true,
+                        )
+                    } else {
+                        askBatchQuality(
+                            pending,
+                            if (key == "phone") com.hikari.app.download.DownloadKind.EXPORT
+                            else com.hikari.app.download.DownloadKind.OFFLINE,
+                        )
+                    }
                 } else {
                     showDlDest = false
                 }
@@ -9579,4 +9628,30 @@ private fun MarkChip(
             maxLines = 1,
         )
     }
+}
+
+private fun sendBatchToIdm(
+    context: android.content.Context,
+    urls: List<String>,
+    fileNames: List<String>,
+): Boolean {
+    if (urls.isEmpty() || urls.size != fileNames.size) return false
+    val firstUri = runCatching { Uri.parse(urls.first()) }.getOrNull() ?: return false
+    val urlArray = urls.toTypedArray()
+    val nameArray = fileNames.toTypedArray()
+    val intent = Intent(Intent.ACTION_VIEW, firstUri).apply {
+        putExtra("video_list", urlArray)
+        putExtra("video_list.filename", nameArray)
+        putExtra("url_list", urlArray)
+        putExtra("url_list.filename", nameArray)
+        if (urls.size == 1) putExtra("filename", nameArray.first())
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    for (pkg in listOf("idm.internet.download.manager.plus", "idm.internet.download.manager")) {
+        val targeted = Intent(intent).setPackage(pkg)
+        if (targeted.resolveActivity(context.packageManager) != null) {
+            runCatching { context.startActivity(targeted) }.onSuccess { return true }
+        }
+    }
+    return false
 }
