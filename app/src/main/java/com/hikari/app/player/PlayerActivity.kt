@@ -20214,6 +20214,10 @@ class PlayerActivity : ComponentActivity() {
             """https?(?::|%3a)(?:/|%2f){2}[^"'\s<>()]+""",
             RegexOption.IGNORE_CASE,
         )
+        val rawParamRegex = Regex(
+            """[?&](?:link|url|dl|file|src|target|dest|redirect|r)=(https?(?::|%3a)(?:/|%2f){2}[^&\s"'<>()]+)""",
+            RegexOption.IGNORE_CASE,
+        )
 
         repeat(3) {
             var next: String? = null
@@ -20230,6 +20234,18 @@ class PlayerActivity : ComponentActivity() {
                     if (decoded.startsWith("http", ignoreCase = true)) {
                         next = decoded
                         break
+                    }
+                }
+            }
+
+            if (next == null) {
+                val paramHit = rawParamRegex.find(cur)?.groupValues?.getOrNull(1)?.trim()
+                if (!paramHit.isNullOrBlank()) {
+                    val decoded = runCatching {
+                        java.net.URLDecoder.decode(paramHit, "UTF-8")
+                    }.getOrDefault(paramHit).trim()
+                    if (decoded.startsWith("http", ignoreCase = true) && decoded != cur) {
+                        next = decoded
                     }
                 }
             }
@@ -20990,19 +21006,30 @@ class PlayerActivity : ComponentActivity() {
                 append(playingTitle.ifBlank { "video" })
                 val ep = episodeLabel()
                 if (ep.isNotBlank()) append(" - ").append(ep)
-            }.replace(Regex("[\\\\/:*?\"<>|]"), " ").trim().take(80)
+            }.replace(Regex("[\\/:*?\"<>|]"), " ").trim().take(80)
+
+            val cleanHeaders = headers.filterKeys { k ->
+                !k.equals("Referer", ignoreCase = true) &&
+                    !k.equals("Referrer", ignoreCase = true) &&
+                    !k.equals("Origin", ignoreCase = true)
+            }
 
             val view = android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
                 addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                // Explicitly clear any referrer / extra-header fields so 1DM+ leaves referrer empty
+                putExtra(android.content.Intent.EXTRA_REFERRER, null as android.os.Parcelable?)
+                putExtra(android.content.Intent.EXTRA_REFERRER_NAME, "")
+                putExtra("Referer", "")
+                putExtra("referrer", "")
                 // Pre-fill filename in 1DM+ editor
                 if (fileName.isNotBlank()) {
                     putExtra("extra_filename", fileName)
                     putExtra("title", fileName)
                 }
-                // Pass adapted HTTP headers so neither 429-sensitive CDNs nor 403 hotlink hosts break 1DM+
-                if (headers.isNotEmpty()) {
+                // Pass non-referrer HTTP headers only
+                if (cleanHeaders.isNotEmpty()) {
                     val headerBundle = android.os.Bundle()
-                    headers.forEach { (k, v) -> headerBundle.putString(k, v) }
+                    cleanHeaders.forEach { (k, v) -> headerBundle.putString(k, v) }
                     putExtra("android.media.intent.extra.HTTP_HEADERS", headerBundle)
                     putExtra("extra_headers", headerBundle)
                 }
@@ -21047,8 +21074,6 @@ class PlayerActivity : ComponentActivity() {
         }
         leaveAfterDownloadPick()
     }
-
-    
 
     private fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT < 33) return
@@ -21957,3 +21982,4 @@ private const val MAX_RETRY_WINDOW_MS = 15_000L
  *  finishes, servers land), so a count that has not moved for this long is the
  *  frozen "N still searching" that used to sit on screen forever. */
 private const val SEARCH_QUIET_MS = 60_000L
+’
