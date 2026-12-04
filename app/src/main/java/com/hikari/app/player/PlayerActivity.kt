@@ -20205,9 +20205,40 @@ class PlayerActivity : ComponentActivity() {
      * paused first so the two never talk over each other; the external player
      * starts from the beginning.
      */
+    private fun cleanWrappedMediaUrl(rawUrl: String): String {
+        var cur = rawUrl.trim().replace("&amp;", "&")
+        if (cur.isBlank()) return cur
+
+        val embeddedDirect = Regex(
+            """(https?://(?:video-downloads\.googleusercontent\.com|[^"'\s<>?&=]+\.googleusercontent\.com)/[^"'\s<>)]+)""",
+            RegexOption.IGNORE_CASE,
+        ).find(cur)
+        if (embeddedDirect != null) {
+            val candidate = runCatching {
+                java.net.URLDecoder.decode(embeddedDirect.groupValues[1], "UTF-8")
+            }.getOrDefault(embeddedDirect.groupValues[1])
+            if (candidate.startsWith("http", ignoreCase = true)) {
+                cur = candidate
+            }
+        } else {
+            val uri = runCatching { Uri.parse(cur) }.getOrNull()
+            val paramNames = uri?.queryParameterNames.orEmpty()
+            for (p in listOf("link", "url", "dl", "file", "src", "target", "dest")) {
+                val matchName = paramNames.firstOrNull { it.equals(p, ignoreCase = true) } ?: continue
+                val qVal = uri?.getQueryParameter(matchName)?.trim().orEmpty()
+                if (qVal.startsWith("http", ignoreCase = true)) {
+                    cur = qVal
+                    break
+                }
+            }
+        }
+        return cur
+    }
+
     private fun resolveSingleHubCloudUrl(url: String, headers: Map<String, String>): String {
-        val host = runCatching { android.net.Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
-        if (!host.contains("hubcloud") && !url.contains("hubcloud", ignoreCase = true)) return url
+        val preCleaned = cleanWrappedMediaUrl(url)
+        val host = runCatching { android.net.Uri.parse(preCleaned).host.orEmpty().lowercase() }.getOrDefault("")
+        if (!host.contains("hubcloud") && !preCleaned.contains("hubcloud", ignoreCase = true)) return preCleaned
 
         return runCatching {
             val reqBuilder = okhttp3.Request.Builder().url(url)
@@ -20260,7 +20291,7 @@ class PlayerActivity : ComponentActivity() {
                 }
                 url
             }
-        }.getOrDefault(url)
+        }.getOrDefault(preCleaned)
     }
 
     private fun openExternalPlayer() {
