@@ -3493,6 +3493,7 @@ fun DetailScreen(
             val swappedEps = ArrayList<Pair<Int, Int>>()
             val idmUrls = ArrayList<String>(ordered.size)
             val idmNames = ArrayList<String>(ordered.size)
+            val idmHeaders = ArrayList<Map<String, String>>(ordered.size)
             try {
                 for (ep in ordered) {
                     val epCacheKey = dlEpKey(ep)
@@ -3528,6 +3529,7 @@ fun DetailScreen(
                         val cleanTitle = batchItem.title.replace(Regex("""[\\/:*?"<>|]+"""), "_").trim().ifBlank { "Video" }
                         idmUrls.add(src.url)
                         idmNames.add("$cleanTitle $label.$ext")
+                        idmHeaders.add(src.headers)
                         done++
                     } else {
                         val epKey = ep.id.ifBlank { "s" + ep.season + "e" + ep.number }
@@ -3571,7 +3573,7 @@ fun DetailScreen(
                     return@launch
                 }
                 val opened = withContext(Dispatchers.Main) {
-                    sendBatchToIdm(context, idmUrls, idmNames)
+                    sendBatchToIdm(context, idmUrls, idmNames, idmHeaders)
                 }
                 runCatching {
                     android.widget.Toast.makeText(
@@ -9634,21 +9636,46 @@ private fun sendBatchToIdm(
     context: android.content.Context,
     urls: List<String>,
     fileNames: List<String>,
+    headersList: List<Map<String, String>> = emptyList(),
 ): Boolean {
     if (urls.isEmpty() || urls.size != fileNames.size) return false
-    val firstUri = runCatching { Uri.parse(urls.first()) }.getOrNull() ?: return false
+    val pkgs = listOf("idm.internet.download.manager.plus", "idm.internet.download.manager")
+
+    if (urls.size == 1) {
+        val firstUri = runCatching { Uri.parse(urls.first()) }.getOrNull() ?: return false
+        val singleIntent = Intent(Intent.ACTION_VIEW, firstUri).apply {
+            putExtra("filename", fileNames.first())
+            headersList.firstOrNull()?.takeIf { it.isNotEmpty() }?.let { hdrs ->
+                val flat = ArrayList<String>(hdrs.size * 2)
+                hdrs.forEach { (k, v) -> flat.add(k); flat.add(v) }
+                putExtra("android.media.intent.extra.HTTP_HEADERS", flat.toTypedArray())
+            }
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        for (pkg in pkgs) {
+            val targeted = Intent(singleIntent).setPackage(pkg)
+            if (targeted.resolveActivity(context.packageManager) != null) {
+                runCatching { context.startActivity(targeted) }.onSuccess { return true }
+            }
+        }
+        return false
+    }
+
+    // Multiple episodes: omit data URI so 1DM+ opens its batch grabber/list
+    // instead of treating Intent.data as a single-file download.
     val urlArray = urls.toTypedArray()
     val nameArray = fileNames.toTypedArray()
-    val intent = Intent(Intent.ACTION_VIEW, firstUri).apply {
-        putExtra("video_list", urlArray)
-        putExtra("video_list.filename", nameArray)
+    val batchIntent = Intent(Intent.ACTION_VIEW).apply {
         putExtra("url_list", urlArray)
         putExtra("url_list.filename", nameArray)
-        if (urls.size == 1) putExtra("filename", nameArray.first())
+        putExtra("video_list", urlArray)
+        putExtra("video_list.filename", nameArray)
+        putStringArrayListExtra("url_list", ArrayList(urls))
+        putStringArrayListExtra("url_list.filename", ArrayList(fileNames))
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
-    for (pkg in listOf("idm.internet.download.manager.plus", "idm.internet.download.manager")) {
-        val targeted = Intent(intent).setPackage(pkg)
+    for (pkg in pkgs) {
+        val targeted = Intent(batchIntent).setPackage(pkg)
         if (targeted.resolveActivity(context.packageManager) != null) {
             runCatching { context.startActivity(targeted) }.onSuccess { return true }
         }
