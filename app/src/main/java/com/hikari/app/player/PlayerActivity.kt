@@ -20205,140 +20205,64 @@ class PlayerActivity : ComponentActivity() {
      * paused first so the two never talk over each other; the external player
      * starts from the beginning.
      */
-    private fun cleanWrappedMediaUrl(rawUrl: String): String {
-        var cur = rawUrl.trim().replace("&amp;", "&")
-        if (cur.isBlank()) return cur
-
-        val queryKeys = listOf("link", "url", "dl", "file", "src", "target", "dest", "redirect", "r")
-        val directUrlRegex = Regex(
-            """https?(?::|%3a)(?:/|%2f){2}[^"'\s<>()]+""",
-            RegexOption.IGNORE_CASE,
-        )
-
-        repeat(3) {
-            var next: String? = null
-
-            val uri = runCatching { Uri.parse(cur) }.getOrNull()
-            val paramNames = uri?.queryParameterNames.orEmpty()
-            for (k in queryKeys) {
-                val matchedKey = paramNames.firstOrNull { it.equals(k, ignoreCase = true) } ?: continue
-                val rawVal = uri?.getQueryParameter(matchedKey)?.trim().orEmpty()
-                if (rawVal.isNotBlank()) {
-                    val decoded = runCatching {
-                        java.net.URLDecoder.decode(rawVal, "UTF-8")
-                    }.getOrDefault(rawVal).trim()
-                    if (decoded.startsWith("http", ignoreCase = true)) {
-                        next = decoded
-                        break
-                    }
-                }
-            }
-
-            if (next == null) {
-                val matches = directUrlRegex.findAll(cur).map { m ->
-                    runCatching {
-                        java.net.URLDecoder.decode(m.value, "UTF-8")
-                    }.getOrDefault(m.value).trim().trimEnd('"', ')', ']', '>')
-                }.filter { candidate ->
-                    candidate.startsWith("http", ignoreCase = true) && candidate != cur
-                }.toList()
-
-                next = matches.lastOrNull { cand ->
-                    val low = cand.lowercase()
-                    low.contains("googleusercontent.com") ||
-                        low.contains("video-downloads") ||
-                        low.substringBefore("?").matches(
-                            Regex(""".*\.(mp4|mkv|mov|webm|m3u8|mpd|avi|ts)$""", RegexOption.IGNORE_CASE)
-                        )
-                } ?: matches.lastOrNull()
-            }
-
-            if (next.isNullOrBlank() || next == cur) return cur
-            cur = next.replace("&amp;", "&")
-        }
-
-        return cur
-    }
-
     private fun resolveSingleHubCloudUrl(url: String, headers: Map<String, String>): String {
-        val preCleaned = cleanWrappedMediaUrl(url)
-        val host = runCatching { android.net.Uri.parse(preCleaned).host.orEmpty().lowercase() }.getOrDefault("")
-        val needsUnwrap = host.contains("hubcloud") || preCleaned.contains("hubcloud", ignoreCase = true)
-        if (!needsUnwrap) return preCleaned
-
-        fun isDirectMedia(u: String): Boolean {
-            val low = u.lowercase()
-            if (low.contains("googleusercontent.com") || low.contains("pixeldrain")) return true
-            val cleanPath = low.substringBefore("?")
-            return cleanPath.matches(Regex(".*\\.(mp4|mkv|mov|webm|m3u8|avi|ts)$", RegexOption.IGNORE_CASE))
-        }
-
-        fun extractDirectFromHtml(html: String): String? {
-            val normalized = html.replace("\\/", "/").replace("&amp;", "&")
-            val directRegex = Regex(
-                """https?://[^"'\s<>()\\]+(?:googleusercontent\.com/[^"'\s<>()\\]+|pixeldrain\.[^/\s"'<>()\\]+/(?:api/file|u)/[^"'\s<>()\\]+|\.(?:mp4|mkv|mov|webm|m3u8)(?:\?[^"'\s<>()\\]*)?)""",
-                RegexOption.IGNORE_CASE,
-            )
-            val hit = directRegex.find(normalized)?.value?.trim()
-                ?.trimEnd('"', '\'', ')', ']', '>', ';', ',')
-            if (!hit.isNullOrBlank() && isDirectMedia(hit)) return hit
-
-            val candidateRegex = Regex(
-                """https?://[^"'\s<>()\\]*(?:hubcloud|pixeldrain|workers\.dev|r2\.dev|fastdl|cloud|dl|file|get)[^"'\s<>()\\]*(?:/[^"'\s<>()\\]+|\?[^"'\s<>()\\]+)""",
-                RegexOption.IGNORE_CASE,
-            )
-            val candidates = candidateRegex.findAll(normalized).map { m ->
-                m.value.trim().trimEnd('"', '\'', ')', ']', '>', ';', ',')
-            }.filter { c ->
-                c.startsWith("http", ignoreCase = true) &&
-                    !c.endsWith(".css", ignoreCase = true) &&
-                    !c.endsWith(".js", ignoreCase = true) &&
-                    !c.endsWith(".png", ignoreCase = true) &&
-                    !c.endsWith(".jpg", ignoreCase = true) &&
-                    !c.endsWith(".jpeg", ignoreCase = true) &&
-                    !c.endsWith(".svg", ignoreCase = true) &&
-                    !c.endsWith(".ico", ignoreCase = true)
-            }.toList()
-
-            return candidates.firstOrNull { isDirectMedia(it) }
-                ?: candidates.firstOrNull { it.contains("pixeldrain", ignoreCase = true) || it.contains("googleusercontent", ignoreCase = true) }
-                ?: candidates.firstOrNull { it != preCleaned && it != url }
-        }
+        val host = runCatching { android.net.Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
+        if (!host.contains("hubcloud") && !url.contains("hubcloud", ignoreCase = true)) return url
 
         return runCatching {
+            val reqBuilder = okhttp3.Request.Builder().url(url)
+            headers.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
+            }
+            if (headers.none { it.key.equals("User-Agent", ignoreCase = true) }) {
+                reqBuilder.header("User-Agent", Http.UA)
+            }
             val probeClient = PlayerHttp.client.newBuilder()
                 .followRedirects(true)
                 .followSslRedirects(true)
                 .build()
-
-            fun fetchPage(target: String): Pair<String, String> {
-                val rb = okhttp3.Request.Builder().url(target)
-                headers.forEach { (k, v) ->
-                    if (k.isNotBlank() && v.isNotBlank()) rb.header(k, v)
+            probeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val finalUrl = resp.request.url.toString()
+                if (finalUrl.contains("googleusercontent.com", ignoreCase = true) ||
+                    finalUrl.contains("pixeldrain", ignoreCase = true) ||
+                    finalUrl.substringBefore("?").matches(
+                        Regex(""".*\.(mp4|mkv|mov|webm|m3u8)$""", RegexOption.IGNORE_CASE)
+                    )
+                ) {
+                    return@use finalUrl
                 }
-                if (headers.none { it.key.equals("User-Agent", ignoreCase = true) }) {
-                    rb.header("User-Agent", Http.UA)
+                val body = resp.body?.string().orEmpty()
+                val directMatch = Regex(
+                    """https?://[^"'\s<>)]+(?:googleusercontent\.com/[^"'\s<>)]+|\.(?:mp4|mkv|mov|webm)(?:\?[^"'\s<>)]*)?)""",
+                    RegexOption.IGNORE_CASE,
+                ).find(body)?.value
+                if (!directMatch.isNullOrBlank()) {
+                    return@use directMatch.replace("&amp;", "&")
                 }
-                probeClient.newCall(rb.build()).execute().use { resp ->
-                    val finalUrl = resp.request.url.toString()
-                    val text = if (isDirectMedia(finalUrl)) "" else resp.body?.string().orEmpty()
-                    return finalUrl to text
+                val nextPageMatch = Regex(
+                    """https?://[^"'\s<>)]*hubcloud[^"'\s<>)]*(?:/[^"'\s<>)]+|\?id=[^"'\s<>)]+)""",
+                    RegexOption.IGNORE_CASE,
+                ).find(body)?.value
+                if (!nextPageMatch.isNullOrBlank() && nextPageMatch != url) {
+                    val nextUrl = nextPageMatch.replace("&amp;", "&")
+                    val req2 = okhttp3.Request.Builder().url(nextUrl)
+                    headers.forEach { (k, v) ->
+                        if (k.isNotBlank() && v.isNotBlank()) req2.header(k, v)
+                    }
+                    probeClient.newCall(req2.build()).execute().use { resp2 ->
+                        val body2 = resp2.body?.string().orEmpty()
+                        val direct2 = Regex(
+                            """https?://[^"'\s<>)]+(?:googleusercontent\.com/[^"'\s<>)]+|\.(?:mp4|mkv|mov|webm)(?:\?[^"'\s<>)]*)?)""",
+                            RegexOption.IGNORE_CASE,
+                        ).find(body2)?.value
+                        if (!direct2.isNullOrBlank()) return@use direct2.replace("&amp;", "&")
+                    }
                 }
+                url
             }
-
-            var currentTarget = preCleaned
-            val visited = HashSet<String>()
-            repeat(3) {
-                if (!visited.add(currentTarget)) return@repeat
-                val (finalUrl, body) = fetchPage(currentTarget)
-                if (isDirectMedia(finalUrl)) return@runCatching finalUrl
-                val extracted = extractDirectFromHtml(body) ?: return@repeat
-                if (isDirectMedia(extracted)) return@runCatching extracted
-                currentTarget = extracted
-            }
-            preCleaned
-        }.getOrDefault(preCleaned)
+        }.getOrDefault(url)
     }
+
     private fun openExternalPlayer() {
         val src = sources.getOrNull(currentIndex)
         val rawUrl = src?.url.orEmpty()
@@ -20375,10 +20299,8 @@ class PlayerActivity : ComponentActivity() {
                     intent.getStringExtra("title")?.takeIf { it.isNotBlank() }?.let {
                         putExtra("title", it)
                     }
-                    removeExtra(android.content.Intent.EXTRA_REFERRER)
-                    putExtra(android.content.Intent.EXTRA_REFERRER_NAME, "")
-                    putExtra("Referer", "")
-                    putExtra("referrer", "")
+                    src.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value
+                        ?.takeIf { it.isNotBlank() }?.let { putExtra("Referer", it) }
                     src.headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
                         ?.takeIf { it.isNotBlank() }?.let { putExtra("User-Agent", it) }
                     addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -20897,16 +20819,54 @@ class PlayerActivity : ComponentActivity() {
                 val unwrapped = resolveSingleHubCloudUrl(rawSrc.url, rawSrc.headers)
                 if (unwrapped != rawSrc.url) rawSrc.copy(url = unwrapped) else rawSrc
             }
-            val cleanHeaders = resolvedSrc.headers.filterKeys { k ->
-                !k.equals("Referer", ignoreCase = true) &&
-                    !k.equals("Referrer", ignoreCase = true) &&
-                    !k.equals("Origin", ignoreCase = true)
+            val hasRefererOrOrigin = resolvedSrc.headers.keys.any { k ->
+                k.equals("Referer", ignoreCase = true) || k.equals("Origin", ignoreCase = true)
             }
-            launchExternalManagerWithHeaders(resolvedSrc, cleanHeaders)
+            if (!hasRefererOrOrigin) {
+                launchExternalManagerWithHeaders(resolvedSrc, resolvedSrc.headers)
+                return@launch
+            }
+            val strippedHeaders = resolvedSrc.headers.filterKeys { k ->
+                !k.equals("Referer", ignoreCase = true) && !k.equals("Origin", ignoreCase = true)
+            }
+            // Fast adaptive probe: test if the CDN accepts a 1-byte request without Referer/Origin.
+            // If 200/206 -> send clean headers (avoids 429 rate-limits in 1DM+).
+            // If 401/403 -> keep Referer/Origin so hotlink-protected servers still work.
+            val chosenHeaders = withTimeoutOrNull(3_000L) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val probeClient = PlayerHttp.client.newBuilder()
+                            .connectTimeout(2_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            .readTimeout(2_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            .build()
+                        val reqBuilder = okhttp3.Request.Builder()
+                            .url(resolvedSrc.url)
+                            .header("Range", "bytes=0-0")
+                        strippedHeaders.forEach { (k, v) ->
+                            if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
+                        }
+                        if (strippedHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                            reqBuilder.header("User-Agent", Http.UA)
+                        }
+                        probeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                            if (resp.code == 401 || resp.code == 403) resolvedSrc.headers else strippedHeaders
+                        }
+                    }.getOrDefault(strippedHeaders)
+                }
+            } ?: strippedHeaders
+            launchExternalManagerWithHeaders(resolvedSrc, chosenHeaders)
         }
     }
 
     private fun launchExternalManagerWithHeaders(src: PlayerSource, headers: Map<String, String>) {
+        // Pause active video/audio (including dual audio) before handing off to 1DM
+        runCatching {
+            stopDualAudio()
+            player?.let {
+                it.playWhenReady = false
+                it.pause()
+            }
+        }
         runCatching {
             val uri = android.net.Uri.parse(src.url)
             val fileName = buildString {
@@ -20915,26 +20875,17 @@ class PlayerActivity : ComponentActivity() {
                 if (ep.isNotBlank()) append(" - ").append(ep)
             }.replace(Regex("[\\\\/:*?\"<>|]"), " ").trim().take(80)
 
-            val cleanHeaders = headers.filterKeys { k ->
-                !k.equals("Referer", ignoreCase = true) &&
-                    !k.equals("Referrer", ignoreCase = true) &&
-                    !k.equals("Origin", ignoreCase = true)
-            }
             val view = android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
                 addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                removeExtra(android.content.Intent.EXTRA_REFERRER)
-                putExtra(android.content.Intent.EXTRA_REFERRER_NAME, "")
-                putExtra("Referer", "")
-                putExtra("referrer", "")
                 // Pre-fill filename in 1DM+ editor
                 if (fileName.isNotBlank()) {
                     putExtra("extra_filename", fileName)
                     putExtra("title", fileName)
                 }
-                // Pass non-referrer HTTP headers only
-                if (cleanHeaders.isNotEmpty()) {
+                // Pass adapted HTTP headers so neither 429-sensitive CDNs nor 403 hotlink hosts break 1DM+
+                if (headers.isNotEmpty()) {
                     val headerBundle = android.os.Bundle()
-                    cleanHeaders.forEach { (k, v) -> headerBundle.putString(k, v) }
+                    headers.forEach { (k, v) -> headerBundle.putString(k, v) }
                     putExtra("android.media.intent.extra.HTTP_HEADERS", headerBundle)
                     putExtra("extra_headers", headerBundle)
                 }
