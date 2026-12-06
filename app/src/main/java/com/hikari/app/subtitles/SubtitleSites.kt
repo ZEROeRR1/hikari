@@ -316,7 +316,50 @@ object SubtitleIds {
         }
         return best
     }
+
+    suspend fun candidates(title: String, isSeriesHint: Boolean): List<SubtitleCandidate> =
+        withContext(Dispatchers.IO) {
+            val name = title.trim()
+            if (name.length < 2) return@withContext emptyList()
+            val q = H.enc(name.lowercase())
+            val body = Http.getStringQuiet(
+                "https://v3.sg.media-imdb.com/suggestion/h/$q.json",
+                mapOf("Accept" to "application/json"),
+            ) ?: return@withContext emptyList()
+            val arr = runCatching { JSONObject(body).optJSONArray("d") }.getOrNull()
+                ?: return@withContext emptyList()
+            val out = ArrayList<SubtitleCandidate>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id").trim()
+                val label = o.optString("l").trim()
+                if (!id.startsWith("tt") || label.isBlank()) continue
+                val qType = o.optString("q").trim()
+                val year = o.optString("y").toIntOrNull()
+                val series = if (qType.isNotBlank()) qType.contains("TV", ignoreCase = true) else isSeriesHint
+                val imgUrl = o.optJSONObject("i")?.optString("imageUrl")?.trim().orEmpty()
+                out += SubtitleCandidate(
+                    imdbId = id,
+                    title = label,
+                    year = year,
+                    isSeries = series,
+                    kindLabel = qType.ifBlank { if (series) "TV" else "Movie" },
+                    posterUrl = imgUrl,
+                )
+            }
+            out.distinctBy { it.imdbId }.take(8)
+        }
 }
+
+data class SubtitleCandidate(
+    val imdbId: String,
+    val title: String,
+    val year: Int? = null,
+    val isSeries: Boolean = false,
+    val kindLabel: String = "",
+    val posterUrl: String = "",
+)
+
 
 
 /** The little bit of HTML handling every scraper here needs. */
