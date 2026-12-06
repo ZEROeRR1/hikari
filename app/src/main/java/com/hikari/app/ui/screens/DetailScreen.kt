@@ -3223,13 +3223,27 @@ fun DetailScreen(
         val nm = e.name?.trim().orEmpty()
         return if (nm.isBlank()) base else base + " - " + nm.take(60)
     }
-    fun cancelDlLookup() {
+    fun cancelDlLookup(clearCache: Boolean = false) {
         dlLookupJob?.cancel()
         dlLookupJob = null
         dlGen++
         dlSearching = false
         dlBusy = false
         dlMsg = null
+        if (clearCache) {
+            dlCache.clear()
+            dlServers = emptyList()
+            dlSwept = emptySet()
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            dlLookupJob?.cancel()
+            dlLookupJob = null
+            dlGen++
+            dlCache.clear()
+            dlServers = emptyList()
+        }
     }
     fun resolveFirstServer(eps: List<Episode>, originOnly: Boolean) {
         if (eps.isEmpty() || dlBusy) return
@@ -3244,7 +3258,6 @@ fun DetailScreen(
         dlOriginOnly = originOnly
         val gen = dlGen + 1
         dlGen = gen
-        // Same downloadable rule the sweep filters by (see serversForBatch).
         fun dlOk(s: StreamSource) = BatchServerPlanner.isDownloadable(s)
         val seen = LinkedHashSet<String>()
         val union = ArrayList<StreamSource>()
@@ -3255,61 +3268,59 @@ fun DetailScreen(
         showDlChoice = false
         showDlSelect = false
         showDlServer = true
-        fun publishLive(servers: List<StreamSource>) {
+        var lastUiPushMs = 0L
+        suspend fun publishLive(servers: List<StreamSource>, forceUi: Boolean = false) {
             if (gen != dlGen) return
+            val snapshot: List<StreamSource>?
+            val countNow: Int
             synchronized(union) {
                 var changed = false
                 for (s in servers) {
-                    // The picker lists only what can actually download (same rule
-                    // the sweep filters by): a torrent, external or blank-URL row
-                    // used to sit in the picker and then toast "No downloadable
-                    // server found" the moment it was picked.
                     if (!dlOk(s)) continue
-                    // One row per server, not one row per episode carrying it:
-                    // the same mirror repeats across episodes with a different
-                    // URL, and printing it N times is what made a small sweep
-                    // look like dozens of rows.
-                    if (seen.add(s.providerId + "|" + s.name)) {
+                    if (union.size < 48 && seen.add(s.providerId + "|" + s.name)) {
                         union.add(s)
                         changed = true
                     }
                 }
-                if (changed) {
-                    dlServers = ArrayList(union)
-                    dlMsg = "Found " + union.size + " server" + (if (union.size == 1) "" else "s") + " \u2014 still searching\u2026"
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (changed && (forceUi || union.size <= 2 || now - lastUiPushMs >= 300L)) {
+                    lastUiPushMs = now
+                    snapshot = ArrayList(union)
+                    countNow = union.size
+                } else {
+                    snapshot = null
+                    countNow = union.size
+                }
+            }
+            if (snapshot != null) {
+                withContext(Dispatchers.Main) {
+                    if (gen == dlGen) {
+                        dlServers = snapshot
+                        dlMsg = "Found " + countNow + " server" + (if (countNow == 1) "" else "s") + " \u2014 still searching\u2026"
+                    }
                 }
             }
         }
         var job: Job? = null
-        job = scope.launch {
+        job = scope.launch(Dispatchers.IO) {
             try {
-                // Server-first, all episodes at once: every selected episode runs
-                // its own lookup simultaneously, and the instant ANY episode
-                // reveals a server, that server is resolved for every OTHER
-                // episode too — one targeted call per (episode, provider).
-                // Server rows therefore complete with all episodes together
-                // instead of "1 of 3 — missing E2–3" while each episode
-                // re-discovers the same mirrors on its own. Episodes whose
-                // servers live outside everything discovered still get their
-                // own full lookup afterwards (phase 2, all-extensions only).
-                val slots = kotlinx.coroutines.sync.Semaphore(3)
-                val ioGate = kotlinx.coroutines.sync.Semaphore(8)
+                val slots = kotlinx.coroutines.sync.Semaphore(2)
+                val ioGate = kotlinx.coroutines.sync.Semaphore(4)
                 val mutex = kotlinx.coroutines.sync.Mutex()
                 val filled = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+                val fillCount = java.util.concurrent.atomic.AtomicInteger(0)
                 var fillScope: kotlinx.coroutines.CoroutineScope? = null
-                // Resolves [servers]' providers for every selected episode
-                // except the one they came from. Launched as children of the
-                // sweep scope, so the sweep only finishes once every fill has
-                // landed (or died); [filled] keeps two episodes revealing the
-                // same provider from doubling the work.
                 fun pumpFills(foundEpKey: String, servers: List<StreamSource>, all: List<Episode>) {
                     val fs = fillScope ?: return
                     if (gen != dlGen || servers.isEmpty()) return
+                    val topServers = servers.take(3)
                     for (ep in all) {
                         val ek = dlEpKey(ep)
                         if (ek == foundEpKey) continue
-                        for (s in servers) {
+                        for (s in topServers) {
+                            if (fillCount.get() >= 24) return
                             if (!filled.add(ek + "|" + s.providerId)) continue
+                            fillCount.incrementAndGet()
                             fs.launch {
                                 ioGate.withPermit {
                                     if (gen != dlGen) return@launch
@@ -3317,25 +3328,34 @@ fun DetailScreen(
                                         vm.batchProviderStreams(s.providerId, batchItem, ep)
                                     }.getOrDefault(emptyList())
                                     if (gen != dlGen) return@launch
-                                    val fresh = got.filter { dlOk(it) }
+                                    val fresh = got.filter { dlOk(it) }.take(20)
                                     if (fresh.isEmpty()) return@launch
+                                    var mergedSnapshot: List<StreamSource>? = null
                                     mutex.withLock {
                                         if (gen != dlGen) return@withLock
                                         val have = dlCache[ek].orEmpty()
-                                        val seenKeys = have.map { BatchServerPlanner.serverKey(it) }.toHashSet()
-                                        val merged = ArrayList(have)
-                                        var grew = false
-                                        for (x in fresh) {
-                                            if (seenKeys.add(BatchServerPlanner.serverKey(x))) {
-                                                merged.add(x)
-                                                grew = true
+                                        if (have.size >= 20) {
+                                            mergedSnapshot = null
+                                        } else {
+                                            val seenKeys = have.map { BatchServerPlanner.serverKey(it) }.toHashSet()
+                                            val merged = ArrayList(have)
+                                            var grew = false
+                                            for (x in fresh) {
+                                                if (merged.size >= 20) break
+                                                if (seenKeys.add(BatchServerPlanner.serverKey(x))) {
+                                                    merged.add(x)
+                                                    grew = true
+                                                }
+                                            }
+                                            if (grew) {
+                                                dlCache[ek] = merged
+                                                mergedSnapshot = merged
+                                            } else {
+                                                mergedSnapshot = null
                                             }
                                         }
-                                        if (grew) {
-                                            dlCache[ek] = merged
-                                            publishLive(merged)
-                                        }
                                     }
+                                    if (mergedSnapshot != null) publishLive(mergedSnapshot)
                                 }
                             }
                         }
@@ -3351,22 +3371,24 @@ fun DetailScreen(
                     }
                     val servers = runCatching {
                         vm.serversForBatch(batchItem, ep, origin, onServers = { prog ->
-                            if (gen == dlGen) dlCache[epKey] = prog
-                            pumpFills(epKey, prog, all)
-                            withContext(Dispatchers.Main) { publishLive(prog) }
+                            val boundedProg = prog.filter { dlOk(it) }.take(20)
+                            if (gen == dlGen && boundedProg.isNotEmpty()) dlCache[epKey] = boundedProg
+                            pumpFills(epKey, boundedProg, all)
+                            publishLive(boundedProg)
                         })
                     }.getOrDefault(emptyList())
                     if (gen != dlGen) return emptyList()
+                    val boundedServers = servers.filter { dlOk(it) }.take(20)
                     mutex.withLock {
                         if (gen != dlGen) return@withLock
-                        if (servers.isNotEmpty()) {
-                            dlCache[epKey] = servers
-                            pumpFills(epKey, servers, all)
+                        if (boundedServers.isNotEmpty()) {
+                            dlCache[epKey] = boundedServers
+                            pumpFills(epKey, boundedServers, all)
                         }
-                        publishLive(servers)
                         dlSwept = dlSwept + epKey
                     }
-                    return servers
+                    publishLive(boundedServers, forceUi = true)
+                    return boundedServers
                 }
                 suspend fun sweep(list: List<Episode>, useOrigin: Boolean) {
                     if (list.isEmpty() || gen != dlGen) return
