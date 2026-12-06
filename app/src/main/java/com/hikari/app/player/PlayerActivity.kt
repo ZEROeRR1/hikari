@@ -3788,10 +3788,13 @@ class PlayerActivity : ComponentActivity() {
                     if (fresh.isEmpty()) return@collect
                     sources = sources + fresh
                     notifySourcesChanged()
-                    // Resolve the new servers in the background too, so picking
-                    // one from "Select server" doesn't fall back to a probe wait.
-                    lifecycleScope.launch(Dispatchers.IO) {
-                        runCatching { StreamProbe.warm(fresh.map { it.toStreamSource() }) }
+                    // Warm only a small bounded slice of new servers so heavy multi-provider
+                    // searches don't saturate memory, sockets, or threads.
+                    val warmSlice = fresh.filter { !it.isTorrent && it.url.isNotBlank() }.take(8)
+                    if (warmSlice.isNotEmpty() && !downloadPickMode) {
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            runCatching { StreamProbe.warm(warmSlice.map { it.toStreamSource() }) }
+                        }
                     }
                     // A stalled server (see [awaitReplacementForStalledServer])
                     // is replaced by the first thing that lands here, so a
@@ -3870,8 +3873,9 @@ class PlayerActivity : ComponentActivity() {
         // download-pick mode: nothing is going to play there, so probing (and
         // holding network bandwidth) while the user chooses a server is pure
         // waste.
-        if (!downloadPickMode) lifecycleScope.launch(Dispatchers.IO) {
-            runCatching { StreamProbe.warm(sources.map { it.toStreamSource() }) }
+        if (!downloadPickMode && sources.isNotEmpty()) lifecycleScope.launch(Dispatchers.IO) {
+            val bounded = sources.filter { !it.isTorrent && it.url.isNotBlank() }.take(12)
+            if (bounded.isNotEmpty()) runCatching { StreamProbe.warm(bounded.map { it.toStreamSource() }) }
         }
 
         // If servers are already here (e.g. WebView playback or a source list
@@ -8074,6 +8078,47 @@ class PlayerActivity : ComponentActivity() {
      * Returns the hint [TextView] so a caller can keep its text live (the
      * "server too slow" countdown), or null when no hint was requested.
      */
+    private fun frostedGlassDrawable(cornerDp: Float, accentTint: Boolean = false): GradientDrawable {
+        val density = resources.displayMetrics.density
+        val topColor = if (accentTint) {
+            androidx.core.graphics.ColorUtils.blendARGB(0xCC121722.toInt(), accentMidColor, 0.14f)
+        } else {
+            0xCC121722.toInt()
+        }
+        val bottomColor = 0xB80B0F17.toInt()
+        val strokeColor = if (accentTint) {
+            withAlpha(accentMidColor, 0.42f)
+        } else {
+            0x3DFFFFFF.toInt()
+        }
+        return GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(topColor, bottomColor)
+        ).apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = cornerDp * density
+            setStroke((1f * density).roundToInt().coerceAtLeast(1), strokeColor)
+        }
+    }
+
+    private fun applyFrostedWindow(dialog: Dialog, dimAmount: Float = 0.40f) {
+        val density = resources.displayMetrics.density
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
+            setDimAmount(dimAmount)
+            addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                runCatching {
+                    addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                    attributes = attributes.apply {
+                        blurBehindRadius = (18 * density).roundToInt()
+                    }
+                    setBackgroundBlurRadius((24 * density).roundToInt())
+                }
+            }
+        }
+    }
+
     private fun presentGlass(
         dialog: Dialog,
         title: String,
@@ -8165,11 +8210,11 @@ class PlayerActivity : ComponentActivity() {
         val panelSkin = when {
             testingPanels -> PlayerSkins.TESTING
             sideTvPanel -> PlayerSkins.TV
+            PlayerSkins.normalize(skin) == PlayerSkins.GLASS -> PlayerSkins.MINIMAL
             else -> skin
         }
-        val flatPanel = PlayerSkins.isFlat(panelSkin)
-        val halo = if (tightHalo) (6 * density).toInt()
-        else if (flatPanel) (10 * density).toInt() else glassHaloPx
+        val flatPanel = true
+        val halo = if (tightHalo) (6 * density).toInt() else (10 * density).toInt()
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         // A dialog with no hint of its own still gets a line up here: the title
@@ -8337,37 +8382,16 @@ class PlayerActivity : ComponentActivity() {
             overScrollMode = View.OVER_SCROLL_NEVER
         }
 
-        val panel = CurvedGlassPanel(this).apply {
-            haloPx = halo.toFloat()
-            startColor = accentStartColor
-            midColor = accentMidColor
-            endColor = accentEndColor
-            // The panel wears the Player UI skin, so the sheet that opens on
-            // Source / Subtitles / Audio / Speed matches the control bar the
-            // user picked (Settings -> Player -> Player UI): the bowed neon
-            // glass for Glass, and a flat slab/deck/card for the other three.
-            applySkin(panelSkin)
-            // The rows bend to the panel's curve (see CurvedGlassPanel). The
-            // caller hands over the containers that actually hold them — when
-            // the whole list fits that is the row container itself, and the row
-            // stack's outline then IS the shape. A dialog with rows in two
-            // places (track list + control rows) hands over both.
-            if (!ghostPanel) rowHosts.forEach { bendHost(it) }
-            // …and anything else the content holds that is not part of a host:
-            // a message line above the list (the download sheet's "Episode 683
-            // · …"), which otherwise sits at the panel's full inner width and
-            // gets sliced by the bowed edge. The content is a plain view by
-            // signature; only a container can hold loose children.
-            if (!ghostPanel) (content as? ViewGroup)?.let { bendLoose(it) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val padH = halo + (10 * density).toInt()
+            val padV = halo + (10 * density).toInt()
+            setPadding(padH, padV, padH, padV)
+            val cardBg = frostedGlassDrawable(22f, accentTint = true)
+            background = InsetDrawable(cardBg, halo, halo, halo, halo)
+            clipToPadding = false
         }
         panel.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        // Rows are bent to the curve at their CURRENT height inside the panel, so
-        // a scroll changes which part of the curve each one sits on. Re-bend on
-        // every scroll: without this a row that scrolls up into the panel keeps
-        // the (wider) margins it was given while it was still off-screen, and
-        // the bowed edges slice it — which is what cut the lower quality rows
-        // ("1080p" -> "0p") in a list long enough to scroll.
-        scroll.setOnScrollChangeListener { _, _, _, _, _ -> if (!ghostPanel) panel.rebend() }
 
         val win = windowSize()
         // Width of the PANEL's own silhouette (the halo is added around it), so
@@ -8594,15 +8618,9 @@ class PlayerActivity : ComponentActivity() {
         // height wide and never spans the full width, which is a large part of
         // why it reads as a lightweight overlay instead of a full-screen sheet.
         // The halo is added back on top so the PANEL keeps that width.
+        applyFrostedWindow(dialog, if (tvSheet && !centered) 0.36f else (dimAmount * 0.65f).coerceIn(0.25f, 0.55f))
         dialog.window?.apply {
-            // A full-bleed box (Sources) is exactly the window wide: growing by
-            // the halo overshoots the screen on boxes that clamp oversized
-            // windows, which reads as side gaps around a box meant to run edge
-            // to edge (the red-marked server-box report).
             setLayout(if (edgeToEdge) panelW else panelW + 2 * halo, WindowManager.LayoutParams.WRAP_CONTENT)
-            // The full-page Sources sheet reads as its own centered page
-            // (like the reference client), never a side sheet pinned to the
-            // window edge, which parked its rows at the bottom bezel.
             val sourcesFullPage = edgeToEdge && ghostPanel
             if (tvSheet && !sourcesFullPage && !centered) {
                 setGravity(
@@ -8610,8 +8628,6 @@ class PlayerActivity : ComponentActivity() {
                     else Gravity.END or Gravity.CENTER_VERTICAL
                 )
             } else setGravity(Gravity.CENTER)
-            setDimAmount(if (tvSheet && !centered) 0.50f else dimAmount)
-            addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
         }
 
         if (tvSheet && !centered) {
@@ -8882,13 +8898,13 @@ class PlayerActivity : ComponentActivity() {
         // Same skin-aware margin as [presentGlass]: a flat panel keeps a small
         // one, the curved pane keeps room for its neon.
         val halo = if (PlayerSkins.isFlat(skin)) (10 * density).toInt() else glassHaloPx
-        val panel = CurvedGlassPanel(this).apply {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            haloPx = halo.toFloat()
-            startColor = accentStartColor
-            midColor = accentMidColor
-            endColor = accentEndColor
-            applySkin(skin)
+            val pad = halo + (14 * density).toInt()
+            setPadding(pad, pad, pad, pad)
+            val cardBg = frostedGlassDrawable(22f, accentTint = true)
+            background = InsetDrawable(cardBg, halo, halo, halo, halo)
         }
         panel.addView(ProgressBar(this).apply {
             indeterminateTintList = ColorStateList.valueOf(accentMidColor)
@@ -9723,11 +9739,13 @@ class PlayerActivity : ComponentActivity() {
      */
     private fun appendSources(cumulative: List<com.hikari.app.data.StreamSource>) {
         if (cumulative.isEmpty()) return
+        val maxSources = 90
         val seen = HashSet<String>(sources.size + cumulative.size)
         for (s in sources) seen.add(s.identityKey())
         val out = sources.toMutableList()
         var added = false
         for (s in cumulative) {
+            if (out.size >= maxSources) break
             if (!seen.add(s.identityKey())) continue
             // A single unconvertible row must never abort the batch (see the
             // snapshot parse): the list keeps whatever converts.
@@ -9735,7 +9753,14 @@ class PlayerActivity : ComponentActivity() {
             added = true
         }
         if (added) {
-            sources = out
+            sources = if (out.size > maxSources) {
+                val active = out.getOrNull(currentIndex)
+                val trimmed = out.take(maxSources).toMutableList()
+                if (active != null && active !in trimmed) {
+                    trimmed[trimmed.lastIndex] = active
+                }
+                trimmed
+            } else out
             notifySourcesChanged()
         }
     }
@@ -12098,10 +12123,14 @@ class PlayerActivity : ComponentActivity() {
                 // second line) rather than by its internal marker label.
                 val userFile = f.label?.takeIf { isUserSubLabel(it) }?.removePrefix(USER_SUB_PREFIX)
                 val primary = when {
-                    userFile != null -> userFile
-                    else -> lang ?: trackLabel(f.label ?: f.id, i)
+                    userFile != null -> (lang ?: userFile.substringBefore(" · ").trim()).take(24)
+                    else -> (lang ?: trackLabel(f.label ?: f.id, i)).take(24)
                 }
-                val sub = if (userFile != null) lang else trackSub(primary, f.label, f.id)
+                val sub = if (userFile != null) {
+                    userFile.substringAfter(" · ", "").takeIf { it.isNotBlank() } ?: lang
+                } else {
+                    trackSub(primary, f.label, f.id)
+                }
                 if (!textDisabled && overrideSelects(p, group, i)) overrideSelected = true
                 rows.add(
                     TrackRow(
@@ -12642,47 +12671,173 @@ class PlayerActivity : ComponentActivity() {
      */
     private fun showSubtitleSearchDialog() {
         val density = resources.displayMetrics.density
-        val dialog = Dialog(this, android.R.style.Theme_Translucent_NoTitleBar)
-        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun dp(v: Float): Int = (v * density).roundToInt()
 
-        val status = TextView(this).apply {
-            dpText(10f)
-            setTextColor(0xFF9AA5B5.toInt())
-            includeFontPadding = false
-            visibility = View.GONE
+        val dialog = Dialog(this, android.R.style.Theme_Translucent_NoTitleBar)
+        val win = windowSize()
+        val sheetW = if (win.x > win.y) {
+            (win.x * 0.84f).roundToInt().coerceAtMost(dp(680f))
+        } else {
+            (win.x * 0.94f).roundToInt()
+        }
+        val sheetH = (win.y * 0.85f).roundToInt().coerceAtLeast(dp(280f))
+
+        // Semi-transparent frosted glass bottom sheet
+        val sheetCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = frostedGlassDrawable(24f, accentTint = true)
+            clipToOutline = true
+            setPadding(dp(14f), dp(8f), dp(14f), dp(10f))
         }
 
-        // What the box opens with, computed ONCE: the English name (plus the
-        // episode) the sites index — see [subtitleSearchSeed]. It is also what
-        // "the user did not retype the title" is measured against below.
-        val seed = subtitleSearchSeed()
-        val input = EditText(this).apply {
-            // Pre-filled with what is playing, from the ITEM when there is one
-            // and from the intent's own title when there is not — see
-            // [playingTitle] — and always as the sites index it (English).
-            setText(seed)
-            hint = I18n.t("Title to search for")
-            setHintTextColor(0x88FFFFFF.toInt())
-            setTextColor(0xFFFFFFFF.toInt())
-            dpText(12f)
-            includeFontPadding = false
-            maxLines = 1
-            inputType = android.text.InputType.TYPE_CLASS_TEXT
-            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+        // Top drag-handle pill
+        val handlePill = View(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = 999f
-                setColor(0x1AFFFFFF.toInt())
-                setStroke((1 * density).toInt().coerceAtLeast(1), 0x33FFFFFF)
+                setColor(0x44FFFFFF)
             }
-            setPadding(
-                (12 * density).toInt(), (8 * density).toInt(),
-                (12 * density).toInt(), (8 * density).toInt()
+        }
+        sheetCard.addView(
+            FrameLayout(this).apply {
+                addView(
+                    handlePill,
+                    FrameLayout.LayoutParams(dp(36f), dp(4f), Gravity.CENTER)
+                )
+            },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(12f)
             )
+        )
+
+        val episode = currentEpisode()
+        val base = favouriteItem
+        val wanted = com.hikari.app.i18n.I18n.currentTag.substringBefore('-').lowercase()
+
+        val seedTitle = playingTitle.trim()
+        var selectedSeason = episode?.season ?: 0
+        var selectedEpisode = episode?.number ?: 0
+        var selectedCandidate: com.hikari.app.subtitles.SubtitleCandidate? = null
+
+        fun formatEpTag(s: Int, e: Int): String = when {
+            s > 0 && e > 0 -> String.format(java.util.Locale.US, "S%02dE%02d", s, e)
+            s > 0 -> String.format(java.util.Locale.US, "S%02d", s)
+            e > 0 -> String.format(java.util.Locale.US, "E%02d", e)
+            else -> ""
         }
 
-        fun accentPill(text: String): TextView = TextView(this).apply {
-            this.text = text
+        // Top context bar ("Dark · S01E01" + Close button)
+        val contextHeader = TextView(this).apply {
+            dpText(11f)
+            setTextColor(0xFFA8C5B0.toInt())
+            includeFontPadding = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        fun refreshContextHeader(titleText: String) {
+            val epTag = formatEpTag(selectedSeason, selectedEpisode)
+            val cleanT = titleText.ifBlank { seedTitle }
+            contextHeader.text = if (cleanT.isNotBlank() && epTag.isNotBlank()) "$cleanT · $epTag"
+            else cleanT.ifBlank { epTag }
+        }
+        refreshContextHeader(seedTitle)
+
+        val closeSheetBtn = TextView(this).apply {
+            text = "✕"
+            dpText(12f)
+            setTextColor(0xE6FFFFFF.toInt())
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0x1EFFFFFF)
+            }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { dialog.dismiss() }
+        }
+
+        sheetCard.addView(
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(
+                    contextHeader,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        .apply { marginEnd = dp(8f) }
+                )
+                addView(
+                    closeSheetBtn,
+                    LinearLayout.LayoutParams(dp(28f), dp(28f))
+                )
+            },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6f) }
+        )
+
+        // Search bar + inline S# / E# dropdown pills + Search button
+        val searchBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 14f * density
+                setColor(0x28FFFFFF.toInt())
+                setStroke(dp(1f).coerceAtLeast(1), 0x33FFFFFF)
+            }
+            setPadding(dp(10f), dp(6f), dp(8f), dp(6f))
+        }
+        val wandIcon = TextView(this).apply {
+            text = "✦"
+            dpText(12f)
+            setTextColor(withAlpha(accentMidColor, 0.95f))
+            includeFontPadding = false
+        }
+        val input = EditText(this).apply {
+            setText(seedTitle)
+            hint = I18n.t("Title to search for")
+            setHintTextColor(0x88FFFFFF.toInt())
+            setTextColor(0xFFFFFFFF.toInt())
+            dpText(12.5f)
+            includeFontPadding = false
+            maxLines = 1
+            background = null
+            inputType = android.text.InputType.TYPE_CLASS_TEXT
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            setPadding(dp(8f), dp(2f), dp(6f), dp(2f))
+        }
+        val clearBtn = TextView(this).apply {
+            text = "✕"
+            dpText(11f)
+            setTextColor(0xCCFFFFFF.toInt())
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            val p = dp(5f)
+            setPadding(p, p, p, p)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                selectedCandidate = null
+                input.setText("")
+                refreshContextHeader("")
+                input.requestFocus()
+            }
+        }
+        searchBox.addView(wandIcon, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        searchBox.addView(input, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ))
+        searchBox.addView(clearBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+
+        fun dropdownPill(label: String): TextView = TextView(this).apply {
+            text = label
             dpText(11f)
             setTextColor(0xFFFFFFFF.toInt())
             gravity = Gravity.CENTER
@@ -12690,86 +12845,179 @@ class PlayerActivity : ComponentActivity() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = 999f
-                setColor(withAlpha(accentMidColor, 0.22f))
-                setStroke((1 * density).toInt().coerceAtLeast(1), withAlpha(accentMidColor, 0.85f))
+                setColor(0x2EFFFFFF.toInt())
+                setStroke(dp(1f).coerceAtLeast(1), 0x3DFFFFFF)
             }
-            setPadding(
-                (14 * density).toInt(), (8 * density).toInt(),
-                (14 * density).toInt(), (8 * density).toInt()
-            )
+            setPadding(dp(11f), dp(8f), dp(11f), dp(8f))
             isClickable = true
             isFocusable = true
         }
 
-        val searchBtn = accentPill(I18n.t("Search"))
-        val results = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val seasonPill = dropdownPill(if (selectedSeason > 0) "S$selectedSeason ▾" else "S·All ▾")
+        val episodePill = dropdownPill(if (selectedEpisode > 0) "E$selectedEpisode ▾" else "E·All ▾")
+        val searchBtn = dropdownPill(I18n.t("Search")).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f
+                setColor(withAlpha(accentMidColor, 0.32f))
+                setStroke(dp(1f).coerceAtLeast(1), withAlpha(accentMidColor, 0.92f))
+            }
+        }
 
-        content.addView(
+        sheetCard.addView(
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(
-                    (10 * density).toInt(), (4 * density).toInt(),
-                    (10 * density).toInt(), (4 * density).toInt()
-                )
-                addView(input, LinearLayout.LayoutParams(
+                addView(searchBox, LinearLayout.LayoutParams(
                     0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-                ).apply { marginEnd = (8 * density).toInt() })
+                ).apply { marginEnd = dp(6f) })
+                addView(seasonPill, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(5f) })
+                addView(episodePill, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(5f) })
                 addView(searchBtn)
             },
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6f) }
+        )
+
+        // Language chips bar
+        var langFilter = subsPrefs.getString("sub_lang_filter", "").orEmpty()
+        var lastQuery = ""
+        var searchDone = false
+        var searchGen = 0
+
+        val langStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val langCodes = ArrayList<String>().apply {
+            val common = listOf(
+                "en", "hi", "ar", "fr", "es", "pt", "id", "bn", "ta", "te",
+                "ml", "ur", "ru", "zh", "ja", "ko",
+            )
+            add("")
+            if (wanted.isNotBlank() && wanted != "en" && wanted in common) add(wanted)
+            for (c in common) if (c !in this) add(c)
+        }
+        val langChips = LinkedHashMap<String, TextView>()
+        fun langLabelOf(code: String): String =
+            if (code.isBlank()) I18n.t("All")
+            else com.hikari.app.subtitles.SubtitleLang.of(code).label
+        fun paintChips() {
+            for ((code, chip) in langChips) {
+                val on = code == langFilter
+                (chip.background as? GradientDrawable)?.apply {
+                    setColor(if (on) withAlpha(accentMidColor, 0.85f) else 0xFF1E2530.toInt())
+                    setStroke(
+                        dp(1f).coerceAtLeast(1),
+                        if (on) withAlpha(accentMidColor, 0.95f) else 0x2EFFFFFF,
+                    )
+                }
+                chip.setTextColor(if (on) 0xFFFFFFFF.toInt() else 0xCCFFFFFF.toInt())
+            }
+        }
+
+        // Scrollable body holding status, poster candidates, and all Online Results
+        val scrollBody = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(4f), 0, dp(36f))
+        }
+        val resultsScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_ALWAYS
+            addView(scrollBody, ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+        }
+        sheetCard.addView(
+            resultsScroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
             )
         )
-        content.addView(status, LinearLayout.LayoutParams(
+
+        val status = TextView(this).apply {
+            dpText(10.5f)
+            setTextColor(0xFF9AA5B5.toInt())
+            includeFontPadding = false
+            visibility = View.GONE
+        }
+        val statusBarFill = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f
+                setColor(withAlpha(accentMidColor, 0.9f))
+            }
+        }
+        val statusProgressBar = FrameLayout(this).apply {
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f
+                setColor(0x22FFFFFF.toInt())
+            }
+            addView(statusBarFill, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(2.5f).coerceAtLeast(2)
+            ))
+        }
+
+        val candidateStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+        }
+        val candidateScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            addView(candidateStrip)
+        }
+
+        val resultsHeading = TextView(this).apply {
+            dpText(11.5f)
+            setTextColor(withAlpha(accentMidColor, 0.95f))
+            setTypeface(typeface, Typeface.BOLD)
+            includeFontPadding = false
+            visibility = View.GONE
+        }
+        val results = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        scrollBody.addView(status, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            setMargins(
-                (13 * density).toInt(), (8 * density).toInt(),
-                (13 * density).toInt(), 0
-            )
-        })
-        content.addView(results, LinearLayout.LayoutParams(
+        ).apply { topMargin = dp(4f) })
+        scrollBody.addView(statusProgressBar, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(3f).coerceAtLeast(3)
+        ).apply { topMargin = dp(4f); bottomMargin = dp(6f) })
+        scrollBody.addView(candidateScroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8f) })
+        scrollBody.addView(resultsHeading, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(6f) })
+        scrollBody.addView(results, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
 
-        fun setStatus(text: String?) {
+        fun refreshEpPills() {
+            seasonPill.text = if (selectedSeason > 0) "S$selectedSeason ▾" else "S·All ▾"
+            episodePill.text = if (selectedEpisode > 0) "E$selectedEpisode ▾" else "E·All ▾"
+            refreshContextHeader(input.text.toString().trim())
+        }
+
+        fun setStatus(text: String?, showBar: Boolean = false) {
             status.text = text.orEmpty()
             status.visibility = if (text.isNullOrBlank()) View.GONE else View.VISIBLE
+            statusProgressBar.visibility = if (showBar && !text.isNullOrBlank()) View.VISIBLE else View.GONE
         }
         fun setBusy(busy: Boolean) {
             searchBtn.isEnabled = !busy
             searchBtn.alpha = if (busy) 0.55f else 1f
-            // The BUTTON says what it is doing. The panel's status line already
-            // reported the search, but the button — the thing the user just
-            // tapped — read "Search" throughout, so a search in flight looked
-            // exactly like a tap that had done nothing at all. It goes back to
-            // "Search" the moment the search is over, including when it ends
-            // with nothing found.
             searchBtn.text = if (busy) I18n.t("Searching…") else I18n.t("Search")
         }
 
-        val episode = currentEpisode()
-        val base = favouriteItem
-        val wanted = com.hikari.app.i18n.I18n.currentTag.substringBefore('-').lowercase()
-
-        // The language bar's state. It is built further down, once [render]
-        // exists — a local function cannot be referenced before it is declared —
-        // but the state lives here because [render] reads it. "" is "All"; the
-        // choice is remembered between openings like the panel's other
-        // preferences.
-        var langFilter = subsPrefs.getString("sub_lang_filter", "").orEmpty()
-        // The query the last search ran with, and whether it finished, so a
-        // language tap can RE-FILTER what is already on screen instead of
-        // searching the sites again.
-        var lastQuery = ""
-        var searchDone = false
-
-        // Everything the CURRENT search has so far: the sites' tracks, the
-        // addons' tracks, a per-source count, the sources that never answered,
-        // and the ids that were asked with. Filled in as each source lands —
-        // the panel shows the search happening instead of a spinner for the
-        // slowest site — so each collection is synchronized.
         val siteTracks = java.util.Collections.synchronizedList(
             ArrayList<com.hikari.app.subtitles.SiteTrack>()
         )
@@ -12779,26 +13027,95 @@ class PlayerActivity : ComponentActivity() {
         val idsTried = java.util.Collections.synchronizedList(ArrayList<String>())
         var lastRender = 0L
 
-        /**
-         * Lays the panel out from whatever has arrived. Called once per source
-         * as it lands (throttled — a site that answers with two hundred tracks
-         * must not rebuild the list six times for nothing; [isDone] always
-         * paints) and once more when every source has finished.
-         */
+        fun buildOnlineResultRow(
+            titleText: String,
+            sourceLabel: String,
+            formatBadge: String,
+            onDownload: () -> Unit,
+        ): View {
+            val rowCard = LinearLayout(this@PlayerActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 14f * density
+                    setColor(0x22FFFFFF.toInt())
+                    setStroke(dp(1f).coerceAtLeast(1), 0x2BFFFFFF)
+                }
+                setPadding(dp(13f), dp(12f), dp(12f), dp(12f))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onDownload() }
+            }
+            val leftCol = LinearLayout(this@PlayerActivity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            leftCol.addView(TextView(this@PlayerActivity).apply {
+                text = titleText
+                dpText(11.5f)
+                setTextColor(0xFFFFFFFF.toInt())
+                setTypeface(typeface, Typeface.BOLD)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                includeFontPadding = false
+            })
+            val metaRow = LinearLayout(this@PlayerActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            metaRow.addView(TextView(this@PlayerActivity).apply {
+                text = "Download · $sourceLabel"
+                dpText(9.5f)
+                setTextColor(withAlpha(accentMidColor, 0.95f))
+                includeFontPadding = false
+            })
+            if (formatBadge.isNotBlank()) {
+                metaRow.addView(TextView(this@PlayerActivity).apply {
+                    text = formatBadge.uppercase()
+                    dpText(8.5f)
+                    setTextColor(0xFFDCE3EE.toInt())
+                    includeFontPadding = false
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = 6f * density
+                        setColor(0x26FFFFFF)
+                    }
+                    setPadding(dp(5f), dp(2f), dp(5f), dp(2f))
+                }, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(8f) })
+            }
+            leftCol.addView(metaRow, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4f) })
+
+            val dlBtn = ImageView(this@PlayerActivity).apply {
+                setImageResource(R.drawable.ic_download)
+                imageTintList = ColorStateList.valueOf(withAlpha(accentMidColor, 0.95f))
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 10f * density
+                    setColor(withAlpha(accentMidColor, 0.18f))
+                }
+                val pad = dp(7f)
+                setPadding(pad, pad, pad, pad)
+            }
+            rowCard.addView(leftCol, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginEnd = dp(10f) })
+            rowCard.addView(dlBtn, LinearLayout.LayoutParams(dp(34f), dp(34f)))
+            return rowCard
+        }
+
         fun render(query: String, isDone: Boolean) {
             val now = System.currentTimeMillis()
             if (!isDone && now - lastRender < 250L) return
             lastRender = now
-            // The language bar's choice. A blank code is "All" (no narrowing),
-            // and the comparison goes through SubtitleLang.of so that a site
-            // answering "Arabic" and one answering "ara" are the same language.
             val filterCode = langFilter
             fun keep(lang: String): Boolean = filterCode.isBlank() ||
                 com.hikari.app.subtitles.SubtitleLang.of(lang).code == filterCode
 
-            // The user's own language first, then English, then the rest — each
-            // group keeping the order the site itself offered (which is by
-            // downloads for the sites that report one).
             val siteList = synchronized(siteTracks) {
                 siteTracks.withIndex()
                     .sortedWith(
@@ -12821,10 +13138,6 @@ class PlayerActivity : ComponentActivity() {
                     .map { it.value }
             }.filter { keep(it.lang) }
             val total = siteList.size + addonList.size
-            // While a search is running this line is the live per-source
-            // PROGRESS, so it counts everything that has arrived. Once it is
-            // done AND a language is selected it counts what is actually SHOWN —
-            // otherwise "Found 0 subtitles" sat beside "OpenSubtitles 40".
             val countsText = if (isDone && filterCode.isNotBlank()) {
                 val narrowed = LinkedHashMap<String, Int>()
                 for (t in siteList) narrowed[t.siteName] = (narrowed[t.siteName] ?: 0) + 1
@@ -12837,16 +13150,16 @@ class PlayerActivity : ComponentActivity() {
             else com.hikari.app.subtitles.SubtitleLang.of(filterCode).label
             results.removeAllViews()
             when {
-                !isDone -> setStatus(
-                    I18n.t("Searching…") + if (countsText.isBlank()) "" else "   " + countsText
-                )
+                !isDone -> {
+                    resultsHeading.visibility = View.GONE
+                    setStatus(
+                        I18n.t("Searching…") + if (countsText.isBlank()) "" else "   " + countsText,
+                        showBar = true,
+                    )
+                }
 
                 total == 0 -> {
-                    // WHAT was asked is part of the answer: the ids the
-                    // id-driven sites were given, and which sources stayed
-                    // silent, are what turn "no subtitles found" into something
-                    // that can be acted on (see Stremio's own panel, which
-                    // prints exactly this).
+                    resultsHeading.visibility = View.GONE
                     val ids = synchronized(idsTried) { idsTried.distinct() }
                     val down = synchronized(failures) { failures.toList() }
                     setStatus(
@@ -12855,7 +13168,8 @@ class PlayerActivity : ComponentActivity() {
                             (if (countsText.isBlank()) "" else " · " + countsText) +
                             (if (down.isEmpty()) "" else " · " +
                                 I18n.t("No answer from %s").replace("%s", down.joinToString(", "))) +
-                            (if (ids.isEmpty()) "" else " · " + ids.joinToString(", "))
+                            (if (ids.isEmpty()) "" else " · " + ids.joinToString(", ")),
+                        showBar = false,
                     )
                 }
 
@@ -12863,159 +13177,237 @@ class PlayerActivity : ComponentActivity() {
                     setStatus(
                         I18n.t("Found %s subtitles").replace("%s", total.toString()) +
                             (if (langName.isBlank()) "" else " · " + langName) +
-                            (if (countsText.isBlank()) "" else "   " + countsText)
+                            (if (countsText.isBlank()) "" else "   " + countsText),
+                        showBar = true,
                     )
+                    resultsHeading.text = I18n.t("Online Results (%s)").replace("%s", total.toString())
+                    resultsHeading.visibility = View.VISIBLE
                     var shown = 0
                     for (t in siteList) {
                         if (shown++ >= MAX_SUBTITLE_ROWS) break
-                        val bits = ArrayList<String>(4)
-                        bits += t.siteName
-                        if (t.release.isNotBlank()) bits += t.release.take(70)
-                        if (t.format.isNotBlank() && !t.format.equals("srt", true)) {
-                            bits += t.format.uppercase()
+                        val titleLine = buildString {
+                            append(t.langLabel)
+                            if (t.hearingImpaired) append(" · ").append(I18n.t("Hearing impaired"))
+                            if (t.release.isNotBlank()) append(" - ").append(t.release.take(85))
                         }
-                        if (t.trusted) bits += I18n.t("Trusted")
-                        addOptionRow(
-                            results,
-                            GlassOption(
-                                label = t.langLabel +
-                                    if (t.hearingImpaired) " · " + I18n.t("Hearing impaired")
-                                    else "",
-                                sub = bits.joinToString(" · "),
-                                iconRes = R.drawable.ic_download,
-                                marker = RowMarker.ICON,
-                            ),
+                        val rowView = buildOnlineResultRow(
+                            titleText = titleLine,
+                            sourceLabel = t.siteName,
+                            formatBadge = t.format.ifBlank { "SRT" },
                         ) {
                             dialog.dismiss()
                             applyRemoteSubtitle(com.hikari.app.subtitles.SubtitleSites.toSource(t))
                         }
+                        results.addView(rowView, LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(7f) })
                     }
                     for (s in addonList) {
                         if (shown++ >= MAX_SUBTITLE_ROWS) break
-                        addOptionRow(
-                            results,
-                            GlassOption(
-                                label = languageOf(s.lang) ?: s.lang.ifBlank { I18n.t("Subtitle") },
-                                sub = s.name.ifBlank { I18n.t("Subtitle addon") },
-                                iconRes = R.drawable.ic_download,
-                                marker = RowMarker.ICON,
-                            ),
+                        val langText = languageOf(s.lang) ?: s.lang.ifBlank { I18n.t("Subtitle") }
+                        val rowView = buildOnlineResultRow(
+                            titleText = if (s.name.isNotBlank()) "$langText - ${s.name.take(85)}" else langText,
+                            sourceLabel = I18n.t("Subtitle addon"),
+                            formatBadge = "SRT",
                         ) {
                             dialog.dismiss()
                             applyRemoteSubtitle(s)
                         }
+                        results.addView(rowView, LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(7f) })
                     }
                 }
             }
+            if (playerTvRemote()) applyTvFocus()
         }
 
-        fun runSearch() {
-            if (!searchBtn.isEnabled) return
+        fun runSearch(skipCandidates: Boolean = false) {
             val typed = input.text.toString().trim()
             if (typed.isBlank()) {
-                setStatus(I18n.t("Type a title to search for"))
+                setStatus(I18n.t("Type a title to search for"), showBar = false)
                 return
             }
+            val gen = ++searchGen
+            refreshContextHeader(typed)
             results.removeAllViews()
+            resultsHeading.visibility = View.GONE
             siteTracks.clear()
             addonTracks.clear()
             counts.clear()
             failures.clear()
             idsTried.clear()
-            // No query is on screen while a search is starting, so a language tap
-            // in that window only changes the filter the arriving results are
-            // drawn with (see [render]).
             lastQuery = ""
             searchDone = false
-            setStatus(I18n.t("Searching…"))
+            setStatus(I18n.t("Searching…"), showBar = true)
             setBusy(true)
             val sites = com.hikari.app.subtitles.SubtitleSites.ALL
             lifecycleScope.launch {
+                if (gen != searchGen || isFinishing || isDestroyed) return@launch
                 val addons = runCatching {
                     (applicationContext as HikariApp).providers.providers.value
                         .filterIsInstance<com.hikari.app.providers.StremioAddon>()
                         .filter { it.config.enabled }
                 }.getOrDefault(emptyList())
-                if (isFinishing || isDestroyed) return@launch
+                if (gen != searchGen || isFinishing || isDestroyed) return@launch
                 if (addons.isEmpty() && sites.isEmpty()) {
                     setBusy(false)
-                    setStatus(I18n.t("No subtitle source is available"))
+                    setStatus(I18n.t("No subtitle source is available"), showBar = false)
                     return@launch
                 }
-                val isSeries = episode != null || base?.type == MediaType.SERIES
-                // A title the user RETYPED is a DIFFERENT title: the item's own
-                // id and year must not follow it (asking for "Frozen" from a
-                // Moana page must not resolve Moana's `tt` id and quietly search
-                // for what was already playing). "Not retyped" means the box
-                // still holds what it OPENED with — which is the English seed
-                // (see [subtitleSearchSeed]), not the display title, so the
-                // seeded case keeps the id/year resolution AND asks in English.
-                val sameTitle = base != null &&
-                    (typed.equals(base.title.trim(), true) || typed.equals(seed.trim(), true))
-                // …and an item's display title can be a LOCALISED name (TMDB
-                // hands a Spanish user "Vengadores: Endgame") while every
-                // subtitle site indexes the ORIGINAL release name, so when the
-                // box still holds the item's own title the search asks for
-                // `searchTitle` — the same rule the extension search follows.
-                val query = (if (sameTitle) base?.searchTitle.orEmpty() else typed)
-                    .ifBlank { typed }
-                // What a language tap re-renders with (see the bar below).
+                val cand = selectedCandidate
+                val sameTitle = cand == null && base != null &&
+                    (typed.equals(base.title.trim(), true) ||
+                        typed.equals(base.searchTitle.trim(), true) ||
+                        typed.equals(seedTitle, true))
+                val query = cand?.title ?: ((if (sameTitle) base?.searchTitle.orEmpty() else typed).ifBlank { typed })
+                val isSeries = cand?.isSeries ?: (selectedSeason > 0 || selectedEpisode > 0 || episode != null || base?.type == MediaType.SERIES)
                 lastQuery = query
-                val known = if (sameTitle) base?.id.orEmpty() else ""
-                val year = if (sameTitle) base?.year else null
-                // `tt…`: OpenSubtitles and Subscene answer by it, and the
-                // resolver already knows how to find one for a title scraped
-                // from a site (which carries no id any database recognises).
+
+                if (!skipCandidates) {
+                    val foundCands = runCatching {
+                        com.hikari.app.subtitles.SubtitleIds.candidates(query, isSeries)
+                    }.getOrDefault(emptyList())
+                    if (gen != searchGen || isFinishing || isDestroyed) return@launch
+                    if (foundCands.isNotEmpty()) {
+                        candidateStrip.removeAllViews()
+                        candidateScroll.visibility = View.VISIBLE
+                        val cardW = dp(86f)
+                        val posterH = dp(116f)
+                        for (c in foundCands) {
+                            val active = cand?.imdbId == c.imdbId
+                            val cardBox = LinearLayout(this@PlayerActivity).apply {
+                                orientation = LinearLayout.VERTICAL
+                                background = GradientDrawable().apply {
+                                    shape = GradientDrawable.RECTANGLE
+                                    cornerRadius = 12f * density
+                                    setColor(if (active) withAlpha(accentMidColor, 0.24f) else 0xFF1C232E.toInt())
+                                    setStroke(
+                                        dp(if (active) 1.5f else 1f).coerceAtLeast(1),
+                                        if (active) withAlpha(accentMidColor, 0.95f) else 0x2EFFFFFF,
+                                    )
+                                }
+                                setPadding(dp(4f), dp(4f), dp(4f), dp(6f))
+                                isClickable = true
+                                isFocusable = true
+                                setOnClickListener {
+                                    selectedCandidate = c
+                                    input.setText(c.title)
+                                    if (!c.isSeries) {
+                                        selectedSeason = 0
+                                        selectedEpisode = 0
+                                    }
+                                    refreshEpPills()
+                                    runSearch(skipCandidates = true)
+                                }
+                            }
+                            val posterIv = ImageView(this@PlayerActivity).apply {
+                                scaleType = ImageView.ScaleType.CENTER_CROP
+                                background = GradientDrawable().apply {
+                                    shape = GradientDrawable.RECTANGLE
+                                    cornerRadius = 9f * density
+                                    setColor(0x28FFFFFF.toInt())
+                                }
+                                clipToOutline = true
+                                if (c.posterUrl.isNotBlank()) {
+                                    PosterLoader.model(c.posterUrl)?.let { load(it) }
+                                }
+                            }
+                            cardBox.addView(posterIv, LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT, posterH
+                            ))
+                            cardBox.addView(TextView(this@PlayerActivity).apply {
+                                text = c.title
+                                dpText(9.5f)
+                                setTextColor(0xFFFFFFFF.toInt())
+                                setTypeface(typeface, Typeface.BOLD)
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                                includeFontPadding = false
+                            }, LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { topMargin = dp(4f) })
+                            val subMeta = listOfNotNull(
+                                c.year?.toString(),
+                                c.kindLabel.takeIf { it.isNotBlank() },
+                            ).joinToString(" · ")
+                            cardBox.addView(TextView(this@PlayerActivity).apply {
+                                text = subMeta
+                                dpText(8.5f)
+                                setTextColor(0xFF9AA5B5.toInt())
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                                includeFontPadding = false
+                            }, LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { topMargin = dp(1f) })
+
+                            candidateStrip.addView(
+                                cardBox,
+                                LinearLayout.LayoutParams(cardW, LinearLayout.LayoutParams.WRAP_CONTENT)
+                                    .apply { marginEnd = dp(8f) },
+                            )
+                        }
+                    } else if (cand == null) {
+                        candidateScroll.visibility = View.GONE
+                    }
+                }
+
+                val known = cand?.imdbId ?: (if (sameTitle) base?.id.orEmpty() else "")
+                val year = cand?.year ?: (if (sameTitle) base?.year else null)
                 val imdb = if (known.startsWith("tt")) known else withContext(Dispatchers.IO) {
                     com.hikari.app.subtitles.SubtitleIds.imdb(
                         if (sameTitle) base else null, query, year, isSeries,
                     )
                 }
-                if (isFinishing || isDestroyed) return@launch
+                if (gen != searchGen || isFinishing || isDestroyed) return@launch
                 if (imdb.isNotBlank()) idsTried.add(imdb)
                 val q = com.hikari.app.subtitles.SubtitleQuery(
                     title = query,
                     year = year,
                     imdbId = imdb,
                     isSeries = isSeries,
-                    season = episode?.season ?: 0,
-                    episode = episode?.number ?: 0,
-                    // The language bar's pick, when there is one: the sites that
-                    // order by it then put that language first (nothing filters
-                    // the request itself — the filtering is client-side, in
-                    // [render], because no site narrows by locale).
+                    season = if (isSeries) selectedSeason else 0,
+                    episode = if (isSeries) selectedEpisode else 0,
                     locale = if (langFilter.isBlank()) wanted else langFilter,
                 )
-                // The addons are asked with the typed name alone (an item from
-                // a site scraper carries an id none of them knows, and a
-                // localised display title would be looked up as-is).
-                val addonItem = if (base != null) {
+                val addonItem = if (base != null && sameTitle) {
                     base.copy(id = "", title = query, originalTitle = "", posterUrl = null)
                 } else {
-                    AppMediaItem(providerId = "", id = "", title = query, type = MediaType.MOVIE)
+                    AppMediaItem(
+                        providerId = "",
+                        id = imdb,
+                        title = query,
+                        type = if (isSeries) MediaType.SERIES else MediaType.MOVIE,
+                    )
                 }
-                // Every source at once, each with its own ceiling: one dead site
-                // costs its own timeout and nothing else. The fetches run on IO
-                // because site.search and subtitlesForDetailed do network — on
-                // the main thread they froze the panel into an ANR ("Hikari
-                // isn't responding"). Only the progress repaint hops back to
-                // Main, since it touches views.
+                val epForAddon = if (isSeries && (selectedSeason > 0 || selectedEpisode > 0)) {
+                    Episode(
+                        id = episode?.id.orEmpty(),
+                        name = episode?.name.orEmpty(),
+                        season = selectedSeason.coerceAtLeast(1),
+                        number = selectedEpisode.coerceAtLeast(1),
+                    )
+                } else episode
+
                 coroutineScope {
                     for (site in sites) launch(Dispatchers.IO) {
                         val got = runCatching {
                             withTimeoutOrNull(SITE_SUBTITLE_MS) { site.search(q) }
                         }.getOrNull()
+                        if (gen != searchGen) return@launch
                         if (got == null) failures.add(site.name)
                         else siteTracks.addAll(got)
                         counts[site.name] = got?.size ?: 0
-                        withContext(Dispatchers.Main) { runCatching { render(query, false) } }
+                        withContext(Dispatchers.Main) { if (gen == searchGen) runCatching { render(query, false) } }
                     }
                     for (addon in addons) launch(Dispatchers.IO) {
                         val lookup = runCatching {
                             withTimeoutOrNull(ADDON_SUBTITLE_MS) {
-                                addon.subtitlesForDetailed(addonItem, episode)
+                                addon.subtitlesForDetailed(addonItem, epForAddon)
                             }
                         }.getOrNull()
+                        if (gen != searchGen) return@launch
                         if (lookup == null) {
                             failures.add(addon.config.name)
                         } else {
@@ -13023,89 +13415,78 @@ class PlayerActivity : ComponentActivity() {
                             addonTracks.addAll(lookup.tracks)
                         }
                         counts[addon.config.name] = lookup?.tracks?.size ?: 0
-                        withContext(Dispatchers.Main) { runCatching { render(query, false) } }
+                        withContext(Dispatchers.Main) { if (gen == searchGen) runCatching { render(query, false) } }
                     }
                 }
-                if (isFinishing || isDestroyed) return@launch
+                if (gen != searchGen || isFinishing || isDestroyed) return@launch
                 setBusy(false)
                 searchDone = true
                 runCatching { render(query, true) }.onFailure {
-                    setStatus(I18n.t("Something went wrong showing the results — try again."))
+                    setStatus(I18n.t("Something went wrong showing the results — try again."), showBar = false)
                 }
             }
         }
-        searchBtn.setOnClickListener { runSearch() }
-        input.setOnEditorActionListener { _, _, _ -> runSearch(); true }
 
-        // ---- The subtitle-language bar ----
-        //
-        // It sits ABOVE the title box and the Search button, so the panel reads
-        // "pick a language (All by default), type the name, Search". Without it
-        // a search came back with every language the sites held at once and the
-        // Hindi track the user wanted was somewhere in the middle of fifty
-        // others — the report this exists to answer.
-        //
-        // Built down HERE rather than up with the other views for one mechanical
-        // reason: it has to call [render] (to re-filter what is already on screen
-        // the moment the choice changes), and a local function cannot be
-        // referenced before it is declared. `addView(child, 0, …)` is what still
-        // puts it at the very top of the panel.
-        val ctx = this
-        val langStrip = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-        // The codes offered: All, then the user's OWN language (so the common
-        // choice is one tap away rather than a scroll), then the ones this app is
-        // most often asked for. Each chip's label comes from the same table the
-        // result rows use, so "Hindi" means one thing everywhere.
-        val langCodes = ArrayList<String>()
-        run {
-            val common = listOf(
-                "en", "hi", "ar", "fr", "es", "pt", "id", "bn", "ta", "te",
-                "ml", "ur", "ru", "zh", "ja", "ko",
-            )
-            langCodes.add("")
-            if (wanted.isNotBlank() && wanted != "en" && wanted in common) langCodes.add(wanted)
-            for (c in common) if (c !in langCodes) langCodes.add(c)
-        }
-        val langChips = LinkedHashMap<String, TextView>()
-        fun langLabelOf(code: String): String =
-            if (code.isBlank()) I18n.t("All")
-            else com.hikari.app.subtitles.SubtitleLang.of(code).label
-        fun paintChips() {
-            for ((code, chip) in langChips) {
-                val on = code == langFilter
-                (chip.background as? GradientDrawable)?.apply {
-                    setColor(if (on) withAlpha(accentMidColor, 0.85f) else 0x1AFFFFFF)
-                    setStroke(
-                        (1 * density).toInt().coerceAtLeast(1),
-                        if (on) withAlpha(accentMidColor, 0.95f) else 0x33FFFFFF,
+        seasonPill.setOnClickListener {
+            val sVals = listOf(0) + (1..20).toList()
+            showGlassMenu(
+                I18n.t("Season"),
+                sVals.map { s ->
+                    GlassOption(
+                        label = if (s == 0) I18n.t("All seasons") else "Season $s",
+                        selected = selectedSeason == s,
+                        marker = RowMarker.RADIO,
                     )
-                }
-                chip.setTextColor(if (on) 0xFFFFFFFF.toInt() else 0xCCFFFFFF.toInt())
+                },
+                iconRes = R.drawable.ic_search,
+            ) { idx ->
+                selectedSeason = sVals.getOrElse(idx) { 0 }
+                if (selectedSeason == 0) selectedEpisode = 0
+                refreshEpPills()
+                runSearch(skipCandidates = true)
             }
         }
+
+        episodePill.setOnClickListener {
+            val eVals = listOf(0) + (1..40).toList()
+            showGlassMenu(
+                I18n.t("Episode"),
+                eVals.map { e ->
+                    GlassOption(
+                        label = if (e == 0) I18n.t("All episodes") else "Episode $e",
+                        selected = selectedEpisode == e,
+                        marker = RowMarker.RADIO,
+                    )
+                },
+                iconRes = R.drawable.ic_search,
+            ) { idx ->
+                selectedEpisode = eVals.getOrElse(idx) { 0 }
+                if (selectedEpisode > 0 && selectedSeason <= 0) selectedSeason = 1
+                refreshEpPills()
+                runSearch(skipCandidates = true)
+            }
+        }
+
+        searchBtn.setOnClickListener { runSearch(skipCandidates = false) }
+        input.setOnEditorActionListener { _, _, _ -> runSearch(skipCandidates = false); true }
+
         fun chooseLang(code: String) {
             langFilter = code
             subsPrefs.edit().putString("sub_lang_filter", code).apply()
             paintChips()
-            // Re-FILTER what is already on screen instead of searching again: the
-            // sites have answered, and the only thing that changed is which of
-            // their answers the user wants to see.
             if (lastQuery.isNotBlank()) render(lastQuery, searchDone)
         }
         for (code in langCodes) {
-            val chip = TextView(ctx).apply {
+            val chip = TextView(this).apply {
                 text = langLabelOf(code)
-                dpText(11f)
+                dpText(10.5f)
                 gravity = Gravity.CENTER
                 includeFontPadding = false
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = 999f
                 }
-                setPadding(
-                    (12 * density).toInt(), (6 * density).toInt(),
-                    (12 * density).toInt(), (6 * density).toInt(),
-                )
+                setPadding(dp(11f), dp(5f), dp(11f), dp(5f))
                 isClickable = true
                 isFocusable = true
                 setOnClickListener { chooseLang(code) }
@@ -13116,81 +13497,59 @@ class PlayerActivity : ComponentActivity() {
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { marginEnd = (6 * density).toInt() },
+                ).apply { marginEnd = dp(6f) },
             )
         }
         paintChips()
-        val langBar = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding((13 * density).toInt(), (6 * density).toInt(), 0, 0)
-            addView(TextView(ctx).apply {
-                text = I18n.t("Subtitle language")
-                dpText(10f)
-                setTextColor(0xFF9AA5B5.toInt())
-                includeFontPadding = false
-            })
-            addView(
-                android.widget.HorizontalScrollView(ctx).apply {
-                    isHorizontalScrollBarEnabled = false
-                    addView(langStrip)
-                },
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = (5 * density).toInt() },
-            )
-        }
-        content.addView(
-            langBar,
-            0,
+        sheetCard.addView(
+            android.widget.HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(langStrip)
+            },
+            2,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ),
+            ).apply { bottomMargin = dp(6f) }
         )
 
-        presentGlass(
-            dialog,
-            I18n.t("Load from internet"),
-            content,
-            620f,
-            hint = if (episode != null) {
-                I18n.t("Season %s episode %s")
-                    .replaceFirst("%s", "${episode.season}")
-                    .replaceFirst("%s", "${episode.number}") + " · " +
-                    I18n.t("Searches %s subtitle sites and every addon")
-                        .replace("%s", com.hikari.app.subtitles.SubtitleSites.ALL.size.toString())
-            } else {
-                I18n.t("Searches %s subtitle sites and every addon")
-                    .replace("%s", com.hikari.app.subtitles.SubtitleSites.ALL.size.toString())
-            },
-            iconRes = R.drawable.ic_search,
-            rowHosts = listOf(results),
-            // A BOX, not a stack of rows. The rows arrive WHILE the panel is up
-            // (that is the point of it), and a WRAP_CONTENT window is measured
-            // only when it is shown — so a panel that sizes itself from the rows
-            // it happens to have holds whatever it opened with, which is how
-            // this box ended up the size of its empty search row on the user's
-            // phone. The box is given a definite size instead and the results
-            // scroll inside it: 86% of the window's width (the user's own
-            // sizing note, and roughly what a full-screen results list wants)
-            // and 72% of its height, capped so the whole panel stays on screen
-            // inside the room the hint line leaves.
-            fillFractionX = 0.90f,
-            fillFractionY = 0.88f,
+        com.hikari.app.ui.AppFonts.applyToViewTree(sheetCard, com.hikari.app.ui.AppFonts.appTypeface(this))
+        dialog.setContentView(
+            sheetCard,
+            ViewGroup.LayoutParams(sheetW, sheetH)
         )
-        // The keyboard is the point of this panel: the user came here to type.
-        // ADJUST_RESIZE keeps the panel inside the room that is left once the
-        // IME is up — the panel is centred in its window, so a window that is
-        // NOT resized puts its first row (the field) behind the keyboard, which
-        // is one half of "sometimes the search bar is not there": the box
-        // existed, it was just under the IME. The mode is set on the dialog's
-        // own window, after it is shown (the window does not exist before).
-        dialog.window?.setSoftInputMode(
-            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
-                WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
-        )
-        input.requestFocus()
+        applyFrostedWindow(dialog, 0.42f)
+        dialog.window?.apply {
+            setLayout(sheetW, sheetH)
+            setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                    WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
+            )
+        }
+        dialog.setCanceledOnTouchOutside(true)
+        dialog.setCancelable(true)
+        if (isFinishing || isDestroyed) return
+        if (runCatching { dialog.show() }.isFailure) return
+
+        val wasControllerVisible = controllerVisible
+        runCatching { playerView?.hideController() }
+        val topBarView = findViewById<View>(R.id.player_top_bar)
+        val wasTopBarVisible = topBarView?.visibility == View.VISIBLE
+        topBarView?.visibility = View.GONE
+        dialog.window?.decorView?.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {}
+            override fun onViewDetachedFromWindow(v: View) {
+                v.removeOnAttachStateChangeListener(this)
+                if (wasControllerVisible) runCatching { playerView?.showController() }
+                if (wasTopBarVisible) topBarView?.visibility = View.VISIBLE
+            }
+        })
+        if (playerTvRemote()) applyTvFocus()
+
+        if (seedTitle.isNotBlank()) {
+            runSearch(skipCandidates = false)
+        }
     }
 
     /**
@@ -17143,10 +17502,14 @@ class PlayerActivity : ComponentActivity() {
                 val lang = languageOf(f.language)
                 val userFile = f.label?.takeIf { isUserSubLabel(it) }?.removePrefix(USER_SUB_PREFIX)
                 val primary = when {
-                    userFile != null -> userFile
-                    else -> lang ?: trackLabel(f.label ?: f.id, i)
+                    userFile != null -> (lang ?: userFile.substringBefore(" · ").trim()).take(24)
+                    else -> (lang ?: trackLabel(f.label ?: f.id, i)).take(24)
                 }
-                val sub = if (userFile != null) lang else trackSub(primary, f.label, f.id)
+                val sub = if (userFile != null) {
+                    userFile.substringAfter(" · ", "").takeIf { it.isNotBlank() } ?: lang
+                } else {
+                    trackSub(primary, f.label, f.id)
+                }
                 if (!textDisabled && p != null && overrideSelects(p, group, i)) tOverride = true
                 trows.add(
                     TrackRow(
