@@ -1106,7 +1106,7 @@ class AppStore(private val ctx: Context) {
     const val DEFAULT_LOADING_LOGO_SIZE = 100
 
         /** The player's default shell. TV Player is the new default for both layouts. */
-        const val DEFAULT_PLAYER_SKIN = com.hikari.app.player.PlayerSkins.TESTING
+        const val DEFAULT_PLAYER_SKIN = com.hikari.app.player.PlayerSkins.WEBUI
 
         /** The look of the "finding your server" card ([LoadingStyles]). Poster
          *  card: the title's own poster on a glass card, so the first thing a
