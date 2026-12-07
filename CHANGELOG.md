@@ -9,7 +9,7 @@ All notable changes in this fork (**[ZEROeRR1/hikari](https://github.com/ZEROeRR
 
 ### Added & changed
 - **Refined and consistent player ui**
-- **Added support for downloading with external downloader**
+- **Added support for episodes download with external downloader**
 - **Fixed scrolling to the very bottom (everywhere now)**
 - **Others**
   
