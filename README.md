@@ -27,6 +27,7 @@ Modern Material 3 UI, HLS/DASH playback with per-source headers and subtitles, b
 - **Smart keyboard dismiss** — stay away during scroll and when tapped outside automatically.
 - **Added new Clean player ui** — most used function just one tap away 
 - **Other Tweaks** — native Android overscroll, automated continuous builds, and fork-specific links.
+- **Adding more exciting features with each releases,check release changelog to find out
 
 ---
 
