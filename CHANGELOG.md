@@ -5,6 +5,14 @@ All notable changes in this fork (**[ZEROeRR1/hikari](https://github.com/ZEROeRR
 > **Upstream Base:** Based on **[Hikari](https://github.com/codegeasse1/hikari)** (`v0.12.162`) by [codegeasse1](https://github.com/codegeasse1).
 
 ---
+## 1.2.0-fork
+
+### Added & changed
+- **Refined and consistent player ui**
+- **Added support for downloading with external downloader**
+- **Fixed scrolling to the very bottom (everywhere now)**
+- **Others**
+  
 ## 1.1.5-fork
 ### Added
 - **Beautiful Player UI arrives**
