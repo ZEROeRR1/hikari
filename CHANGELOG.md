@@ -5,6 +5,10 @@ All notable changes in this fork (**[ZEROeRR1/hikari](https://github.com/ZEROeRR
 > **Upstream Base:** Based on **[Hikari](https://github.com/codegeasse1/hikari)** (`v0.12.162`) by [codegeasse1](https://github.com/codegeasse1).
 
 ---
+## 1.2.1-fork
+
+### changes
+- **just one minor change**
 ## 1.2.0-fork
 
 ### Added & changed
