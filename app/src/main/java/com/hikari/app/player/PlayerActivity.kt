@@ -3948,6 +3948,17 @@ class PlayerActivity : ComponentActivity() {
      *  (probe-verified, then the title's own provider, then discovery order);
      *  unknown-height servers never win while a known one exists. A name is
      *  only a claim — a wrong pick falls back through the normal error cycle. */
+    private fun inferSourceHeight(s: PlayerSource): Int {
+        val h = DefaultPlayback.heightOfName(s.name, s.details)
+        if (h > 0) return h
+        val txt = s.name + " " + s.details + " " + s.url
+        if (Regex("(?i)\\b(4k|uhd|2160p?)\\b").containsMatchIn(txt)) return 2160
+        if (Regex("(?i)\\b(854x480|480p?)\\b").containsMatchIn(txt)) return 480
+        if (Regex("(?i)\\b(640x360|360p?)\\b").containsMatchIn(txt)) return 360
+        val m = Regex("(?i)\\b(240|360|480|720|1080|1440|2160)\\s*p\\b").find(txt)
+        return m?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+    }
+
     private fun qualityStartIndex(wanted: Int): Int {
         if (wanted <= 0 || sources.isEmpty()) return -1
         val healthyIdx = sources.indices.filter { i ->
@@ -3957,10 +3968,16 @@ class PlayerActivity : ComponentActivity() {
         }
         if (healthyIdx.isEmpty()) return -1
         val known = healthyIdx.mapNotNull { i ->
-            val h = DefaultPlayback.heightOfName(sources[i].name, sources[i].details)
+            val h = inferSourceHeight(sources[i])
             if (h > 0) i to h else null
         }
         if (known.isEmpty()) return -1
+        val exact = known.filter { it.second == wanted }.map { it.first }
+        if (exact.isNotEmpty()) {
+            return exact.firstOrNull { sources[it].probeVerified() }
+                ?: exact.firstOrNull { sources[it].isFromOrigin() }
+                ?: exact.first()
+        }
         val h = known.filter { it.second <= wanted }.maxByOrNull { it.second }?.second
             ?: known.minByOrNull { it.second }!!.second
         val same = known.filter { it.second == h }.map { it.first }
