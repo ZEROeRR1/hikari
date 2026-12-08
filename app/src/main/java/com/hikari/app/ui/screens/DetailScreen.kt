@@ -2239,6 +2239,7 @@ fun DetailScreen(
     var showFullCast by remember { mutableStateOf(false) }
 
     var playerLaunched by remember { mutableStateOf(false) }
+    var openingFromHistory by remember { mutableStateOf(false) }
     val playerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
@@ -2318,7 +2319,7 @@ fun DetailScreen(
                 )
                 putExtra("loadingAuraColor", loadingAuraArgb)
                 putExtra("startAfterServers", startAfterServers)
-                putExtra("askServer", askServerOnPlay || isTvLayout)
+                putExtra("askServer", (!openingFromHistory || wantsDownload) && (askServerOnPlay || isTvLayout))
                 // NO origin hold, in either playback mode. These two extras used
                 // to carry the window in which the player waited for the
                 // extension the title was opened FROM; the servers that decide
@@ -2375,6 +2376,13 @@ fun DetailScreen(
             return@openStreamsCall
         }
         scopeAskArmed = false
+        val alreadyInHistory = !wantsDownload && historyForTitle.any { h ->
+            if (ep == null) h.episodeId.isBlank() && h.episodeNumber <= 0
+            else (h.episodeId.isNotBlank() && h.episodeId == ep.id) ||
+                (h.seasonNumber == ep.season && h.episodeNumber == ep.number)
+        }
+        val isHistoryResume = (openingFromHistory || alreadyInHistory) && !wantsDownload
+        openingFromHistory = false
         val narrowTo = pendingNarrowTo
         pendingNarrowTo = null
         lastSearchNarrowed = (narrowTo != null)
@@ -2431,24 +2439,98 @@ fun DetailScreen(
         // player's are deliberately identical, so it reads as the same page
         // loading two or three times), every time, for every title.
         val launched = java.util.concurrent.atomic.AtomicBoolean(false)
+        // History direct-resume: when opened from Watch History, look up the exact
+        // server the user previously watched on and start playback on it immediately
+        // without sweeping all extensions first. Falls back to normal search only if
+        // the saved link expired/failed or if the user refreshes servers.
+        if (isHistoryResume && !wantsDownload && narrowTo == null) {
+            vm.liveSearchJob = app.appScope.launch {
+                val warmType = (vm.meta.value ?: m)?.type?.name ?: type.name
+                val epSuffix = "|${mediaId}|${ep?.id.orEmpty()}"
+                val warmKey = "${livePid}|$warmType$epSuffix"
+                val allSaved = runCatching { app.store.lastSourcesFlow().first() }.getOrDefault(emptyMap())
+                val last = allSaved[warmKey]
+                    ?: allSaved.entries.firstOrNull { it.key.endsWith(epSuffix) }?.value
+                val warmUrl = last?.url.orEmpty()
+                val usable = warmUrl.isNotBlank() &&
+                    !warmUrl.startsWith("javascript:", true) &&
+                    !com.hikari.app.net.StreamProbe.knownBad(warmUrl) &&
+                    !com.hikari.app.data.ContentRepository.signedExpired(warmUrl)
+                if (usable && last != null) {
+                    val directSrc = StreamSource(
+                        name = last.name.ifBlank { "Previous server" },
+                        url = warmUrl,
+                        providerId = livePid,
+                        providerName = providers.firstOrNull { it.config.id == livePid }?.config?.name.orEmpty(),
+                    )
+                    val directList = listOf(directSrc)
+                    var startedDirect = false
+                    onUi {
+                        openingFromHistory = true
+                        startedDirect = launchPlayer(directList, ep, sid, startPos, false)
+                        openingFromHistory = false
+                        if (startedDirect) {
+                            launched.set(true)
+                            streams = directList
+                            loadingStreams = false
+                            showSheet = false
+                        }
+                    }
+                    if (startedDirect) {
+                        StreamsLive.append(sid, directList)
+                        StreamsLive.setStatus(sid, "Resuming on ${directSrc.name}…")
+                        StreamsLive.markDone(sid)
+                        // Keep a fallback listener: if the remembered URL fails during playback
+                        // and the player requests a refresh, run the full server search on demand.
+                        var prevRefresh = StreamsLive.refreshFlow(sid).value
+                        StreamsLive.refreshFlow(sid).collect { n ->
+                            if (n == prevRefresh) return@collect
+                            prevRefresh = n
+                            StreamsLive.setStatus(sid, "Re-extracting expired links…")
+                            val fresh = vm.getStreams(ep, force = true)
+                            val freshPlayable = fresh.filter { s ->
+                                s.ytId == null && !s.externalUrl && (s.url.isNotBlank() || s.isTorrent)
+                            }
+                            if (freshPlayable.isNotEmpty()) {
+                                onUi { streams = fresh }
+                                StreamsLive.append(sid, freshPlayable)
+                            }
+                        }
+                        return@launch
+                    }
+                }
+                // Fallback if no valid cached server URL exists (or link expired):
+                // launch player and run standard search (which still ranks last.name first).
+                onUi {
+                    if (!launched.get() && launchPlayer(emptyList<StreamSource>(), ep, sid, startPos, false)) {
+                        launched.set(true)
+                    }
+                }
+                val fallbackStreams = vm.getStreams(ep)
+                val fallbackPlayable = fallbackStreams.filter { s ->
+                    s.ytId == null && !s.externalUrl && (s.url.isNotBlank() || s.isTorrent)
+                }
+                onUi {
+                    loadingStreams = false
+                    streams = fallbackStreams
+                }
+                if (fallbackPlayable.isNotEmpty()) {
+                    StreamsLive.append(sid, fallbackPlayable)
+                }
+                StreamsLive.markDone(sid)
+            }
+            return@openStreamsCall
+        }
         if (launchPlayer(emptyList<StreamSource>(), ep, sid, startPos, wantsDownload)) {
             launched.set(true)
         }
         app.appScope.launch {
-            // "This extension only" is a demand for a FRESH search of that
-            // extension: warming the new session with the last successful URL
-            // (saved by an earlier "My selected servers" play under the same
-            // key) made the player start on the old server instead of the
-            // extension's own results. Skip the warm start for a narrowed
-            // search; the unscoped path below keeps it.
             if (narrowTo != null) return@launch
             runCatching {
                 val warmType = (vm.meta.value ?: m)?.type?.name ?: type.name
                 val warmKey = "${livePid}|$warmType|${mediaId}|${ep?.id.orEmpty()}"
                 val last = app.store.lastSource(warmKey)
                 val warmUrl = last?.url.orEmpty()
-                // Never warm-start on a link already proven dead or expired:
-                // yesterday's signed URL is today's 404.
                 if (warmUrl.isNotBlank() && !warmUrl.startsWith("javascript:", true) &&
                     !com.hikari.app.net.StreamProbe.knownBad(warmUrl) &&
                     !com.hikari.app.data.ContentRepository.signedExpired(warmUrl)
@@ -3019,6 +3101,7 @@ fun DetailScreen(
     }
 
     val tryDownload: (Episode?) -> Unit = { ep ->
+        openingFromHistory = false
         if (!playBlocked(ep)) {
             if (scraperImageMode) openScraperReader(ep)
             else {
@@ -3258,7 +3341,23 @@ fun DetailScreen(
         dlOriginOnly = originOnly
         val gen = dlGen + 1
         dlGen = gen
-        fun dlOk(s: StreamSource) = BatchServerPlanner.isDownloadable(s)
+        fun dlOk(s: StreamSource): Boolean {
+            if (!BatchServerPlanner.isDownloadable(s)) return false
+            if (dlPickHeight > 0) {
+                val h = com.hikari.app.data.ServerMeta.heightOf(s.name, s.details)
+                if (h > 0 && h != dlPickHeight) return false
+            }
+            return true
+        }
+        val targetKeys = eps.map { dlEpKey(it) }.toSet()
+        fun checkFullServerReady(): Boolean {
+            if (targetKeys.isEmpty() || dlCache.size < targetKeys.size) return false
+            val fl = BatchServerPlanner.buildFlavours(targetKeys.toList(), dlCache)
+            return fl.any { f ->
+                f.covered.size >= targetKeys.size &&
+                    (dlPickHeight <= 0 || f.height == dlPickHeight)
+            }
+        }
         val seen = LinkedHashSet<String>()
         val union = ArrayList<StreamSource>()
         dlServers = emptyList()
@@ -3292,11 +3391,18 @@ fun DetailScreen(
                     countNow = union.size
                 }
             }
-            if (snapshot != null) {
+            val fullReady = checkFullServerReady()
+            if (snapshot != null || fullReady) {
                 withContext(Dispatchers.Main) {
                     if (gen == dlGen) {
-                        dlServers = snapshot
-                        dlMsg = "Found " + countNow + " server" + (if (countNow == 1) "" else "s") + " \u2014 still searching\u2026"
+                        dlServers = snapshot ?: ArrayList(union)
+                        if (fullReady) {
+                            dlSearching = false
+                            dlMsg = null
+                            dlLookupJob?.cancel()
+                        } else {
+                            dlMsg = "Found " + countNow + " server" + (if (countNow == 1) "" else "s") + " \u2014 still searching\u2026"
+                        }
                     }
                 }
             }
@@ -4378,10 +4484,12 @@ fun DetailScreen(
             val ep = eps.firstOrNull { it.id == episodeId } ?: return@LaunchedEffect
             resumeHandled = true
             if (!AutoResumeGuard.claim("$providerId|$mediaId|${ep.id}")) return@LaunchedEffect
+            openingFromHistory = true
             tryPlay(ep)
         } else if (episodes.isNullOrEmpty()) {
             resumeHandled = true
             if (!AutoResumeGuard.claim("$providerId|$mediaId|movie")) return@LaunchedEffect
+            openingFromHistory = true
             tryPlay(null)
         }
     }
