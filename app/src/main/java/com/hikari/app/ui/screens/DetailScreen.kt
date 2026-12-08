@@ -2558,7 +2558,12 @@ fun DetailScreen(
                 s.ytId == null && !s.externalUrl && (s.url.isNotBlank() || s.isTorrent) &&
                     (narrowTo == null || s.providerId.isBlank() || s.providerId == narrowTo)
             }
-                basic.sortedBy { if (!it.isTorrent && StreamProbe.isArchive(it.url)) 1 else 0 }
+            basic.sortedWith(
+                compareBy(
+                    { if (!it.isTorrent && StreamProbe.isArchive(it.url)) 1 else 0 },
+                    { if (Regex("(?i)\\b(854x480|480p?)\\b").containsMatchIn(it.name + " " + it.details)) 0 else 1 },
+                )
+            )
         }
         // Late-server hand-off to the player (see [liveSink]).
         vm.liveSink = { partial ->
