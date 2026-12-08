@@ -289,21 +289,6 @@ internal fun WebUiPlayerOverlay(
                 modifier = Modifier
                     .size(36.dp)
                     .clip(CircleShape)
-                    .clickable { onPip() },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    painter = painterResource(id = R.drawable.ic_pip),
-                    contentDescription = "Picture in picture",
-                    tint = Color.White.copy(alpha = 0.92f),
-                    modifier = Modifier.size(19.dp),
-                )
-            }
-
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
                     .clickable { onCycleResize() },
                 contentAlignment = Alignment.Center,
             ) {
