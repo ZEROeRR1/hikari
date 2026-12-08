@@ -3208,7 +3208,16 @@ class PlayerActivity : ComponentActivity() {
             // finger is down before the detector has begun one — no tap,
             // timeline scrub or brightness/volume drag may start or continue.
             // Single-finger gestures work exactly as before.
-            if (pinchActive || event.pointerCount > 1) {
+            if (pinchActive || event.pointerCount > 1 || event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+                holdSpeedTimer?.let { speedHandler.removeCallbacks(it) }
+                holdSpeedTimer = null
+                if (holdingFast) {
+                    holdingFast = false
+                    applySpeed(SPEEDS[speedIndex])
+                    hideHoldSpeedBadge()
+                }
+                verticalMode = 0
+                horizontalMode = false
                 if (event.actionMasked == MotionEvent.ACTION_UP ||
                     event.actionMasked == MotionEvent.ACTION_CANCEL
                 ) {
@@ -17169,6 +17178,7 @@ class PlayerActivity : ComponentActivity() {
                     onOpenSubs = { showSubsDialog() },
                     onOpenSettings = { findViewById<TextView>(R.id.options_btn)?.performClick() },
                     onCycleResize = { cycleResize() },
+                    onPip = { enterPip() },
                     hasEpisodes = favouriteItem != null && favouriteItem?.type != MediaType.MOVIE,
                 )
             }
@@ -21846,6 +21856,13 @@ class PlayerActivity : ComponentActivity() {
         if (isFinishing) silencePlaybackForExit()
         if (::aiDub.isInitialized) aiDub.onActivityPause()
         super.onPause()
+        holdSpeedTimer?.let { speedHandler.removeCallbacks(it) }
+        holdSpeedTimer = null
+        if (holdingFast) {
+            holdingFast = false
+            runCatching { applySpeed(SPEEDS[speedIndex]) }
+            hideHoldSpeedBadge()
+        }
     }
 
     override fun onStop() {

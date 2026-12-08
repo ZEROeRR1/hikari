@@ -60,6 +60,7 @@ internal fun WebUiPlayerOverlay(
     onOpenSubs: () -> Unit,
     onOpenSettings: () -> Unit,
     onCycleResize: () -> Unit,
+    onPip: () -> Unit = {},
     hasEpisodes: Boolean,
 ) {
     var st by remember { mutableStateOf(stateProvider()) }
@@ -77,9 +78,6 @@ internal fun WebUiPlayerOverlay(
     val glassCircleBg = Color(0x9E1A1D22)
     val glassBorder = Color(0x24FFFFFF)
     val greenAccent = Color(0xFF46BE56)
-    val greenLight = Color(0xFF66DC77)
-    val greenBadgeFill = Color(0xB323452F)
-    val greenBadgeStroke = Color(0xCC46BE56)
 
     Box(
         modifier = Modifier
@@ -121,12 +119,6 @@ internal fun WebUiPlayerOverlay(
                 )
         )
 
-        val topBadge = st.badge
-            ?.takeIf { b ->
-                val px = b.removeSuffix("p").toIntOrNull()
-                px == null || px >= 360
-            }
-            ?: "Auto"
 
         Row(
             modifier = Modifier
@@ -195,18 +187,16 @@ internal fun WebUiPlayerOverlay(
 
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(greenBadgeFill)
-                    .border(1.dp, greenBadgeStroke, RoundedCornerShape(8.dp))
-                    .clickable { onCycleResize() }
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .clickable { onPip() },
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = topBadge,
-                    color = greenLight,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_pip),
+                    contentDescription = "Picture in picture",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp),
                 )
             }
 
@@ -299,6 +289,21 @@ internal fun WebUiPlayerOverlay(
                 modifier = Modifier
                     .size(36.dp)
                     .clip(CircleShape)
+                    .clickable { onPip() },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_pip),
+                    contentDescription = "Picture in picture",
+                    tint = Color.White.copy(alpha = 0.92f),
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
                     .clickable { onCycleResize() },
                 contentAlignment = Alignment.Center,
             ) {
@@ -370,7 +375,7 @@ internal fun WebUiPlayerOverlay(
         ) {
             val activeQuality = st.qualities.firstOrNull { it.selected }?.label
                 ?.substringBefore(" ")
-                ?: topBadge
+                ?: "Auto"
             val qualityText = "$activeQuality (Quality)"
 
             val activeAudio = st.audioCurrent?.label?.takeIf {
@@ -444,15 +449,7 @@ internal fun WebUiPlayerOverlay(
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
                     )
-                    Spacer(modifier = Modifier.weight(1f))
-                    if (st.endsAt.isNotBlank() && st.endsAt != "--:--") {
-                        Text(
-                            text = "Ends ${st.endsAt.lowercase(Locale.getDefault())}",
-                            color = Color.White.copy(alpha = 0.72f),
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Normal,
-                        )
-                    }
+
                     Spacer(modifier = Modifier.weight(1f))
                     Text(
                         text = formatWebTime(durMs),
