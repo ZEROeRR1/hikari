@@ -3341,10 +3341,16 @@ fun DetailScreen(
         dlOriginOnly = originOnly
         val gen = dlGen + 1
         dlGen = gen
+        fun parseSourceHeight(s: StreamSource): Int {
+            val combined = (s.name + " " + s.details)
+            if (Regex("(?i)\\b(4k|uhd|2160p?)\\b").containsMatchIn(combined)) return 2160
+            val m = Regex("(?i)\\b(240|360|480|720|1080|1440|2160)\\s*p\\b").find(combined)
+            return m?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        }
         fun dlOk(s: StreamSource): Boolean {
             if (!BatchServerPlanner.isDownloadable(s)) return false
             if (dlPickHeight > 0) {
-                val h = com.hikari.app.data.ServerMeta.heightOf(s.name, s.details)
+                val h = parseSourceHeight(s)
                 if (h > 0 && h != dlPickHeight) return false
             }
             return true
