@@ -15813,8 +15813,8 @@ class PlayerActivity : ComponentActivity() {
             .setBufferDurationsMs(
                 if (isTd) 90_000 else 60_000,   // minBufferMs — the steady-state bank to keep topped up
                 if (isTd) 180_000 else 150_000, // maxBufferMs — ceiling when the link can outrun playback
-                1_000,    // bufferForPlaybackMs — how little we need to start
-                if (isTd) 8_000 else 3_000,     // bufferForPlaybackAfterRebufferMs — prevents rapid stutter loops
+                if (isTd) 1_000 else 750,       // bufferForPlaybackMs — fast first-frame startup (especially on 480p)
+                if (isTd) 8_000 else 2_000,     // bufferForPlaybackAfterRebufferMs — quick recovery without stutter loops
             )
             .setBackBuffer(
                 /* backBufferDurationMs = */ 30_000,
@@ -15905,6 +15905,12 @@ class PlayerActivity : ComponentActivity() {
             }
             // Extension-local proxy URLs are never probed: their ?url= tokens
             // are single-use, and a probe burns the token the play needs.
+            if (!src.torrentStream && !src.local && !isLoopbackHost(src.url) &&
+                isDownloadOnlyWrapper(src.url) && src.url !in unwrappedPlaybackUrls
+            ) {
+                unwrapDownloadAndPlay(index)
+                return
+            }
             val needsProbe = !src.torrentStream && !isLoopbackHost(src.url) &&
                 StreamProbe.needsResolve(src.url, src.isTorrent, src.isM3u8, src.isMpd)
             if (needsProbe) {
@@ -15983,6 +15989,102 @@ class PlayerActivity : ComponentActivity() {
      *  it is guaranteed to choke on (that wasted a full probe plus a full
      *  player error timeout before the failover, which is what made a broken
      *  4KHDHub wrapper feel twice as slow). */
+    /** URLs already unwrapped for direct playback this session (prevents loops). */
+    private val unwrappedPlaybackUrls = HashSet<String>()
+
+    /** True for URLs that commonly behave as "download-only" wrappers or share links
+     *  (HubCloud, Pixeldrain /u/ pages, Google Drive share links, attachment endpoints). */
+    private fun isDownloadOnlyWrapper(url: String): Boolean {
+        val low = url.lowercase()
+        return low.contains("hubcloud") ||
+            low.contains("pixeldrain.com/u/") ||
+            low.contains("pixeldrain.dev/u/") ||
+            low.contains("drive.google.com/file/") ||
+            low.contains("drive.usercontent.google.com") ||
+            low.contains("content-disposition=attachment") ||
+            low.contains("download=1")
+    }
+
+    /** Fast URL-level normalization for known download hosts before HTTP probing. */
+    private fun normalizeDownloadableUrl(url: String): String {
+        val trimmed = url.trim()
+        // Pixeldrain share link -> direct file stream endpoint
+        val pd = Regex("(?i)^https?://(pixeldrain\\.(?:com|dev|net))/u/([A-Za-z0-9_-]+)").find(trimmed)
+        if (pd != null) {
+            val host = pd.groupValues[1]
+            val id = pd.groupValues[2]
+            return "https://$host/api/file/$id?download"
+        }
+        return Http.normalizeDriveUrl(trimmed)
+    }
+
+    /** Unwraps download-only / redirect-wrapped links (HubCloud, Pixeldrain, Drive,
+     *  attachment endpoints) so ExoPlayer can play and seek them directly. */
+    private fun unwrapDownloadAndPlay(index: Int) {
+        if (index < 0 || index >= sources.size) {
+            playDirectInner(index)
+            return
+        }
+        val src = sources[index]
+        unwrappedPlaybackUrls.add(src.url)
+        if (loadingBanner?.visibility != View.VISIBLE) {
+            probeDialog = showGlassProgress(src.name, I18n.t("Preparing stream…"), cancelable = false)
+        }
+        lifecycleScope.launch {
+            val updated = withContext(Dispatchers.IO) {
+                runCatching {
+                    val norm = normalizeDownloadableUrl(src.url)
+                    val hub = resolveSingleHubCloudUrl(norm, src.headers)
+                    var finalUrl = hub
+                    var isM3u8 = src.isM3u8 || finalUrl.contains(".m3u8", true)
+                    var isMpd = src.isMpd || finalUrl.contains(".mpd", true)
+                    val clean = withKnownHotlinkReferer(finalUrl, sanitizeHeaders(src.headers))
+                    val followClient = PlayerHttp.client.newBuilder()
+                        .followRedirects(true)
+                        .followSslRedirects(true)
+                        .connectTimeout(4_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        .readTimeout(4_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        .build()
+                    val reqB = okhttp3.Request.Builder()
+                        .url(finalUrl)
+                        .header("Range", "bytes=0-0")
+                    clean.forEach { (k, v) ->
+                        if (k.isNotBlank() && v.isNotBlank()) reqB.header(k, v)
+                    }
+                    if (clean.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                        reqB.header("User-Agent", Http.UA)
+                    }
+                    runCatching {
+                        followClient.newCall(reqB.build()).execute().use { resp ->
+                            val landed = resp.request.url.toString()
+                            if (landed.isNotBlank()) finalUrl = landed
+                            val ct = resp.header("Content-Type").orEmpty().lowercase()
+                            val cd = resp.header("Content-Disposition").orEmpty().lowercase()
+                            if (ct.contains("mpegurl") || finalUrl.contains(".m3u8", true) || cd.contains(".m3u8")) {
+                                isM3u8 = true
+                            }
+                            if (ct.contains("dash+xml") || finalUrl.contains(".mpd", true) || cd.contains(".mpd")) {
+                                isMpd = true
+                            }
+                        }
+                    }
+                    unwrappedPlaybackUrls.add(finalUrl)
+                    src.copy(url = finalUrl, isM3u8 = isM3u8, isMpd = isMpd)
+                }.getOrDefault(src)
+            }
+            probeDialog?.let { runCatching { it.dismiss() } }
+            probeDialog = null
+            if (currentIndex != index) return@launch
+            if (updated != src) {
+                val list = sources.toMutableList()
+                list[index] = updated
+                sources = list
+                notifySourcesChanged()
+            }
+            playDirectInner(index)
+        }
+    }
+
     private fun probeAndPlay(index: Int) {
         if (index < 0 || index >= sources.size) {
             playDirectInner(index)
@@ -16323,7 +16425,9 @@ class PlayerActivity : ComponentActivity() {
         // session manager; without it ExoPlayer opens the encrypted manifest
         // with no keys and renders a black screen while the timeline still runs.
         val drmManager = buildDrmSessionManager(src.drm, dataSourceFactory)
-        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+        val extractorsFactory = androidx.media3.extractor.DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
             // Ride out transient CDN hiccups quietly — a fresh connection and a
             // Range-resumed read — instead of letting one dropped socket tear
             // the whole player down, while still failing FAST on terminal ones
@@ -19248,9 +19352,11 @@ class PlayerActivity : ComponentActivity() {
     /** The main-media mime for [src] (HLS/DASH), or null to let media3 sniff the
      *  container itself. */
     private fun mainMimeOf(src: PlayerSource): String? = when {
-        src.isM3u8 || src.url.contains(".m3u8", true) || src.url.contains("master.txt", true) ->
+        src.isM3u8 || src.url.contains(".m3u8", true) || src.url.contains("master.txt", true) ||
+            src.url.contains("format=m3u8", true) || src.url.contains("type=m3u8", true) ->
             MimeTypes.APPLICATION_M3U8
-        src.isMpd || src.url.contains(".mpd", true) -> MimeTypes.APPLICATION_MPD
+        src.isMpd || src.url.contains(".mpd", true) || src.url.contains("format=mpd", true) ->
+            MimeTypes.APPLICATION_MPD
         else -> null
     }
 
@@ -20045,6 +20151,11 @@ class PlayerActivity : ComponentActivity() {
      * before reporting failure.
      */
     private fun failoverFromCurrent(details: String, code: Int, headerIssue: Boolean) {
+        val curPos = runCatching { player?.currentPosition ?: 0L }.getOrDefault(0L)
+        if (curPos > 2_000L && (!seekPending || startPositionMs <= 0L)) {
+            startPositionMs = curPos
+            seekPending = true
+        }
         // Like CloudStream: never strand the user — keep trying the next
         // server automatically on every failure. The ONE exception is a server
         // the user picked themselves in the chooser: silently sliding onto a
@@ -20825,6 +20936,9 @@ class PlayerActivity : ComponentActivity() {
     private fun refreshSources(failedIndex: Int, originalError: String? = null): Boolean {
         val session = liveSessionId ?: return false
         if (refreshAttempts >= MAX_REFRESH_ATTEMPTS) return false
+        val stCode = originalError?.let { httpStatusOf(it) }
+        val expiredHttp = stCode != null && (stCode == 401 || stCode == 403 || stCode == 404 || stCode == 410 || stCode >= 500)
+        if (pickedByUser && !expiredHttp) return false
         refreshAttempts++
         resetHeaderWalk()
         noSubsRetry = false
@@ -21205,46 +21319,147 @@ class PlayerActivity : ComponentActivity() {
             return
         }
         lifecycleScope.launch {
-            val resolvedSrc = withContext(Dispatchers.IO) {
-                val unwrapped = resolveSingleHubCloudUrl(rawSrc.url, rawSrc.headers)
-                if (unwrapped != rawSrc.url) rawSrc.copy(url = unwrapped) else rawSrc
+            class ExternalPrep(
+                val src: PlayerSource,
+                val headers: Map<String, String>,
+                val contentType: String = "",
+                val dnsFailed: Boolean = false,
+                val htmlTrap: Boolean = false,
+            )
+
+            val prep = withContext(Dispatchers.IO) {
+                val normUrl = normalizeDownloadableUrl(rawSrc.url)
+                val unwrapped = resolveSingleHubCloudUrl(normUrl, rawSrc.headers)
+                val candidateUrl = if (unwrapped != rawSrc.url) unwrapped else normUrl
+                val baseHeaders = LinkedHashMap<String, String>().apply {
+                    putAll(withKnownHotlinkReferer(candidateUrl, sanitizeHeaders(rawSrc.headers)))
+                    if (keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                        put("User-Agent", Http.UA)
+                    }
+                }
+                val followClient = PlayerHttp.client.newBuilder()
+                    .followRedirects(true)
+                    .followSslRedirects(true)
+                    .connectTimeout(3_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .readTimeout(4_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .build()
+
+                var finalUrl = candidateUrl
+                var contentType = ""
+                var dnsFailed = false
+                var htmlTrap = false
+                var isM3u8 = rawSrc.isM3u8 || candidateUrl.contains(".m3u8", true)
+                var chosenHeaders: Map<String, String> = baseHeaders
+
+                try {
+                    val reqB = okhttp3.Request.Builder().url(candidateUrl)
+                    if (!isM3u8) reqB.header("Range", "bytes=0-1023")
+                    baseHeaders.forEach { (k, v) ->
+                        if (k.isNotBlank() && v.isNotBlank()) reqB.header(k, v)
+                    }
+                    followClient.newCall(reqB.build()).execute().use { resp ->
+                        val landed = resp.request.url.toString()
+                        if (landed.isNotBlank()) finalUrl = landed
+                        contentType = resp.header("Content-Type").orEmpty().lowercase()
+                        val code = resp.code
+                        if (contentType.contains("mpegurl") || finalUrl.contains(".m3u8", true)) {
+                            isM3u8 = true
+                        }
+                        if (contentType.contains("text/html")) {
+                            val snippet = runCatching {
+                                resp.peekBody(2048L).string()
+                            }.getOrDefault("")
+                            if (snippet.contains("#EXTM3U", ignoreCase = true)) {
+                                isM3u8 = true
+                            } else {
+                                htmlTrap = true
+                            }
+                        }
+                        // If a hotlink-protected .m3u8 rejected with 401/403 and had no Referer,
+                        // synthesize Referer/Origin from the stream host and test once so 1DM gets a working header set.
+                        if ((code == 401 || code == 403) &&
+                            baseHeaders.keys.none { it.equals("Referer", ignoreCase = true) }
+                        ) {
+                            val parsed = runCatching { android.net.Uri.parse(finalUrl) }.getOrNull()
+                            val scheme = parsed?.scheme?.takeIf { it.isNotBlank() } ?: "https"
+                            val host = parsed?.host?.takeIf { it.isNotBlank() }
+                            if (host != null) {
+                                val origin = "$scheme://$host"
+                                val synth = LinkedHashMap<String, String>(baseHeaders).apply {
+                                    put("Referer", "$origin/")
+                                    put("Origin", origin)
+                                }
+                                val retryReq = okhttp3.Request.Builder().url(finalUrl)
+                                if (!isM3u8) retryReq.header("Range", "bytes=0-1023")
+                                synth.forEach { (k, v) ->
+                                    if (k.isNotBlank() && v.isNotBlank()) retryReq.header(k, v)
+                                }
+                                runCatching {
+                                    followClient.newCall(retryReq.build()).execute().use { r2 ->
+                                        if (r2.isSuccessful || r2.code == 206) {
+                                            chosenHeaders = synth
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (e: java.net.UnknownHostException) {
+                    dnsFailed = true
+                } catch (_: Throwable) {
+                    // Network hiccup during pre-check — fall through with best known URL & headers
+                }
+
+                // For non-HLS direct files with Referer/Origin, check if CDN accepts clean headers
+                // (avoids 429 rate-limits in 1DM+), while ALWAYS preserving Referer/Origin for HLS (.m3u8).
+                val hasRefererOrOrigin = chosenHeaders.keys.any { k ->
+                    k.equals("Referer", ignoreCase = true) || k.equals("Origin", ignoreCase = true)
+                }
+                if (!dnsFailed && !htmlTrap && !isM3u8 && hasRefererOrOrigin) {
+                    val stripped = chosenHeaders.filterKeys { k ->
+                        !k.equals("Referer", ignoreCase = true) && !k.equals("Origin", ignoreCase = true)
+                    }
+                    runCatching {
+                        val reqNoRef = okhttp3.Request.Builder()
+                            .url(finalUrl)
+                            .header("Range", "bytes=0-0")
+                        stripped.forEach { (k, v) ->
+                            if (k.isNotBlank() && v.isNotBlank()) reqNoRef.header(k, v)
+                        }
+                        followClient.newCall(reqNoRef.build()).execute().use { r ->
+                            if (r.isSuccessful || r.code == 206) {
+                                chosenHeaders = stripped
+                            }
+                        }
+                    }
+                }
+
+                val updatedSrc = rawSrc.copy(
+                    url = finalUrl,
+                    isM3u8 = isM3u8,
+                )
+                ExternalPrep(updatedSrc, chosenHeaders, contentType, dnsFailed, htmlTrap)
             }
-            val hasRefererOrOrigin = resolvedSrc.headers.keys.any { k ->
-                k.equals("Referer", ignoreCase = true) || k.equals("Origin", ignoreCase = true)
-            }
-            if (!hasRefererOrOrigin) {
-                launchExternalManagerWithHeaders(resolvedSrc, resolvedSrc.headers)
+
+            if (prep.dnsFailed) {
+                Toast.makeText(
+                    this@PlayerActivity,
+                    I18n.t("Host could not be resolved for 1DM — try the built-in downloader or another server."),
+                    Toast.LENGTH_LONG,
+                ).show()
+                leaveAfterDownloadPick()
                 return@launch
             }
-            val strippedHeaders = resolvedSrc.headers.filterKeys { k ->
-                !k.equals("Referer", ignoreCase = true) && !k.equals("Origin", ignoreCase = true)
+            if (prep.htmlTrap) {
+                Toast.makeText(
+                    this@PlayerActivity,
+                    I18n.t("This server returned a webpage instead of a direct file — use the built-in downloader."),
+                    Toast.LENGTH_LONG,
+                ).show()
+                leaveAfterDownloadPick()
+                return@launch
             }
-            // Fast adaptive probe: test if the CDN accepts a 1-byte request without Referer/Origin.
-            // If 200/206 -> send clean headers (avoids 429 rate-limits in 1DM+).
-            // If 401/403 -> keep Referer/Origin so hotlink-protected servers still work.
-            val chosenHeaders = withTimeoutOrNull(3_000L) {
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        val probeClient = PlayerHttp.client.newBuilder()
-                            .connectTimeout(2_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
-                            .readTimeout(2_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
-                            .build()
-                        val reqBuilder = okhttp3.Request.Builder()
-                            .url(resolvedSrc.url)
-                            .header("Range", "bytes=0-0")
-                        strippedHeaders.forEach { (k, v) ->
-                            if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
-                        }
-                        if (strippedHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
-                            reqBuilder.header("User-Agent", Http.UA)
-                        }
-                        probeClient.newCall(reqBuilder.build()).execute().use { resp ->
-                            if (resp.code == 401 || resp.code == 403) resolvedSrc.headers else strippedHeaders
-                        }
-                    }.getOrDefault(strippedHeaders)
-                }
-            } ?: strippedHeaders
-            launchExternalManagerWithHeaders(resolvedSrc, chosenHeaders)
+            launchExternalManagerWithHeaders(prep.src, prep.headers)
         }
     }
 
@@ -21259,25 +21474,67 @@ class PlayerActivity : ComponentActivity() {
         }
         runCatching {
             val uri = android.net.Uri.parse(src.url)
-            val fileName = buildString {
+            val lowPath = uri.path.orEmpty().lowercase()
+            val ext = when {
+                src.isM3u8 || lowPath.endsWith(".m3u8") -> "mp4"
+                lowPath.endsWith(".mkv") -> "mkv"
+                lowPath.endsWith(".webm") -> "webm"
+                lowPath.endsWith(".mov") -> "mov"
+                lowPath.endsWith(".ts") -> "ts"
+                else -> "mp4"
+            }
+            val baseName = buildString {
                 append(playingTitle.ifBlank { "video" })
                 val ep = episodeLabel()
                 if (ep.isNotBlank()) append(" - ").append(ep)
             }.replace(Regex("[\\\\/:*?\"<>|]"), " ").trim().take(80)
+            val fileName = if (baseName.isNotBlank() && !baseName.endsWith(".$ext", ignoreCase = true)) {
+                "$baseName.$ext"
+            } else {
+                baseName
+            }
+
+            val finalHeaders = LinkedHashMap<String, String>(headers)
+            if (finalHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                finalHeaders["User-Agent"] = Http.UA
+            }
+            val refererVal = finalHeaders.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+                ?: finalHeaders.entries.firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value
+            val uaVal = finalHeaders.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+            val cookieVal = finalHeaders.entries.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value
 
             val view = android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
                 addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                // Pre-fill filename in 1DM+ editor
+                // Pre-fill filename in 1DM / 1DM+ editor
                 if (fileName.isNotBlank()) {
                     putExtra("extra_filename", fileName)
                     putExtra("title", fileName)
                 }
-                // Pass adapted HTTP headers so neither 429-sensitive CDNs nor 403 hotlink hosts break 1DM+
-                if (headers.isNotEmpty()) {
+                // Explicitly populate 1DM's Referer, User-Agent, and Cookie fields so HLS (.m3u8)
+                // manifests and chunk segments don't get 403 Forbidden.
+                if (!refererVal.isNullOrBlank()) {
+                    putExtra("extra_referer", refererVal)
+                    putExtra("referer", refererVal)
+                }
+                if (!uaVal.isNullOrBlank()) {
+                    putExtra("extra_useragent", uaVal)
+                }
+                if (!cookieVal.isNullOrBlank()) {
+                    putExtra("extra_cookies", cookieVal)
+                }
+                // Pass full HTTP headers in both Bundle and StringArray forms for 1DM/ADM/external managers
+                if (finalHeaders.isNotEmpty()) {
                     val headerBundle = android.os.Bundle()
-                    headers.forEach { (k, v) -> headerBundle.putString(k, v) }
+                    val headerLines = ArrayList<String>(finalHeaders.size)
+                    finalHeaders.forEach { (k, v) ->
+                        if (k.isNotBlank() && v.isNotBlank()) {
+                            headerBundle.putString(k, v)
+                            headerLines.add("$k: $v")
+                        }
+                    }
                     putExtra("android.media.intent.extra.HTTP_HEADERS", headerBundle)
                     putExtra("extra_headers", headerBundle)
+                    putExtra("headers", headerLines.toTypedArray())
                 }
             }
 
@@ -21320,8 +21577,6 @@ class PlayerActivity : ComponentActivity() {
         }
         leaveAfterDownloadPick()
     }
-
-    
 
     private fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT < 33) return
