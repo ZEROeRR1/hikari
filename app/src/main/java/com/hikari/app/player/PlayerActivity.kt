@@ -3788,6 +3788,8 @@ class PlayerActivity : ComponentActivity() {
                         }
                     }
                 }
+                val warmedUrls = HashSet<String>()
+                var sessionWarmedCount = 0
                 StreamsLive.flow(liveId).collect { incoming ->
                     if (incoming.isEmpty()) return@collect
                     val have = sources.map { it.identityKey() }.toHashSet()
@@ -3797,12 +3799,18 @@ class PlayerActivity : ComponentActivity() {
                     if (fresh.isEmpty()) return@collect
                     sources = sources + fresh
                     notifySourcesChanged()
-                    // Warm only a small bounded slice of new servers so heavy multi-provider
-                    // searches don't saturate memory, sockets, or threads.
-                    val warmSlice = fresh.filter { !it.isTorrent && it.url.isNotBlank() }.take(8)
-                    if (warmSlice.isNotEmpty() && !downloadPickMode) {
-                        lifecycleScope.launch(Dispatchers.IO) {
-                            runCatching { StreamProbe.warm(warmSlice.map { it.toStreamSource() }) }
+                    // Deduplicate and cap total warmed servers per session (max 8) so long
+                    // multi-extension searches don't exhaust memory and close the search page.
+                    if (!downloadPickMode && !renderedFirstFrame && sessionWarmedCount < 8) {
+                        val remaining = 8 - sessionWarmedCount
+                        val warmSlice = fresh
+                            .filter { !it.isTorrent && it.url.isNotBlank() && warmedUrls.add(it.url) }
+                            .take(remaining)
+                        if (warmSlice.isNotEmpty()) {
+                            sessionWarmedCount += warmSlice.size
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                runCatching { StreamProbe.warm(warmSlice.map { it.toStreamSource() }) }
+                            }
                         }
                     }
                     // A stalled server (see [awaitReplacementForStalledServer])
@@ -21344,12 +21352,36 @@ class PlayerActivity : ComponentActivity() {
                     .readTimeout(4_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
                     .build()
 
+                // Harvest any WebView/Cloudflare cookies for the candidate URL if Cookie header is missing
+                runCatching {
+                    if (baseHeaders.keys.none { it.equals("Cookie", ignoreCase = true) }) {
+                        val cm = android.webkit.CookieManager.getInstance()
+                        val ck = cm.getCookie(candidateUrl)?.takeIf { it.isNotBlank() }
+                            ?: cm.getCookie(rawSrc.url)?.takeIf { it.isNotBlank() }
+                        if (!ck.isNullOrBlank()) baseHeaders["Cookie"] = ck
+                    }
+                }
+
                 var finalUrl = candidateUrl
                 var contentType = ""
                 var dnsFailed = false
                 var htmlTrap = false
                 var isM3u8 = rawSrc.isM3u8 || candidateUrl.contains(".m3u8", true)
                 var chosenHeaders: Map<String, String> = baseHeaders
+                var masterBody: String? = null
+
+                fun mergeCookies(resp: okhttp3.Response, current: Map<String, String>): Map<String, String> {
+                    val setCookies = resp.headers("Set-Cookie")
+                        .mapNotNull { it.substringBefore(';').trim().takeIf { c -> c.contains('=') } }
+                    if (setCookies.isEmpty()) return current
+                    val out = LinkedHashMap<String, String>(current)
+                    val key = out.keys.firstOrNull { it.equals("Cookie", ignoreCase = true) } ?: "Cookie"
+                    val existing = out[key].orEmpty()
+                    out[key] = (existing.split(';').map { it.trim() }.filter { it.isNotEmpty() } + setCookies)
+                        .distinctBy { it.substringBefore('=') }
+                        .joinToString("; ")
+                    return out
+                }
 
                 try {
                     val reqB = okhttp3.Request.Builder().url(candidateUrl)
@@ -21362,6 +21394,7 @@ class PlayerActivity : ComponentActivity() {
                         if (landed.isNotBlank()) finalUrl = landed
                         contentType = resp.header("Content-Type").orEmpty().lowercase()
                         val code = resp.code
+                        chosenHeaders = mergeCookies(resp, chosenHeaders)
                         if (contentType.contains("mpegurl") || finalUrl.contains(".m3u8", true)) {
                             isM3u8 = true
                         }
@@ -21375,29 +21408,51 @@ class PlayerActivity : ComponentActivity() {
                                 htmlTrap = true
                             }
                         }
-                        // If a hotlink-protected .m3u8 rejected with 401/403 and had no Referer,
-                        // synthesize Referer/Origin from the stream host and test once so 1DM gets a working header set.
-                        if ((code == 401 || code == 403) &&
-                            baseHeaders.keys.none { it.equals("Referer", ignoreCase = true) }
-                        ) {
-                            val parsed = runCatching { android.net.Uri.parse(finalUrl) }.getOrNull()
-                            val scheme = parsed?.scheme?.takeIf { it.isNotBlank() } ?: "https"
-                            val host = parsed?.host?.takeIf { it.isNotBlank() }
-                            if (host != null) {
-                                val origin = "$scheme://$host"
-                                val synth = LinkedHashMap<String, String>(baseHeaders).apply {
-                                    put("Referer", "$origin/")
-                                    put("Origin", origin)
+                        if (isM3u8 && (resp.isSuccessful || code == 206)) {
+                            masterBody = runCatching { resp.peekBody(262_144L).string() }.getOrNull()
+                        }
+                        // On 401/403: (1) try synthesizing Referer/Origin if none was present,
+                        // (2) otherwise retry with empty headers (handles Indian CDNs that reject mismatched headers).
+                        if (code == 401 || code == 403) {
+                            var recovered = false
+                            if (baseHeaders.keys.none { it.equals("Referer", ignoreCase = true) }) {
+                                val parsed = runCatching { android.net.Uri.parse(finalUrl) }.getOrNull()
+                                val scheme = parsed?.scheme?.takeIf { it.isNotBlank() } ?: "https"
+                                val host = parsed?.host?.takeIf { it.isNotBlank() }
+                                if (host != null) {
+                                    val origin = "$scheme://$host"
+                                    val synth = LinkedHashMap<String, String>(baseHeaders).apply {
+                                        put("Referer", "$origin/")
+                                        put("Origin", origin)
+                                    }
+                                    val retryReq = okhttp3.Request.Builder().url(finalUrl)
+                                    if (!isM3u8) retryReq.header("Range", "bytes=0-1023")
+                                    synth.forEach { (k, v) ->
+                                        if (k.isNotBlank() && v.isNotBlank()) retryReq.header(k, v)
+                                    }
+                                    runCatching {
+                                        followClient.newCall(retryReq.build()).execute().use { r2 ->
+                                            if (r2.isSuccessful || r2.code == 206) {
+                                                chosenHeaders = mergeCookies(r2, synth)
+                                                if (isM3u8) {
+                                                    masterBody = runCatching { r2.peekBody(262_144L).string() }.getOrNull()
+                                                }
+                                                recovered = true
+                                            }
+                                        }
+                                    }
                                 }
-                                val retryReq = okhttp3.Request.Builder().url(finalUrl)
-                                if (!isM3u8) retryReq.header("Range", "bytes=0-1023")
-                                synth.forEach { (k, v) ->
-                                    if (k.isNotBlank() && v.isNotBlank()) retryReq.header(k, v)
-                                }
+                            }
+                            if (!recovered) {
                                 runCatching {
-                                    followClient.newCall(retryReq.build()).execute().use { r2 ->
-                                        if (r2.isSuccessful || r2.code == 206) {
-                                            chosenHeaders = synth
+                                    val bareReq = okhttp3.Request.Builder().url(finalUrl)
+                                    if (!isM3u8) bareReq.header("Range", "bytes=0-1023")
+                                    followClient.newCall(bareReq.build()).execute().use { rBare ->
+                                        if (rBare.isSuccessful || rBare.code == 206) {
+                                            chosenHeaders = mergeCookies(rBare, emptyMap())
+                                            if (isM3u8) {
+                                                masterBody = runCatching { rBare.peekBody(262_144L).string() }.getOrNull()
+                                            }
                                         }
                                     }
                                 }
@@ -21408,6 +21463,53 @@ class PlayerActivity : ComponentActivity() {
                     dnsFailed = true
                 } catch (_: Throwable) {
                     // Network hiccup during pre-check — fall through with best known URL & headers
+                }
+
+                // Resolve master.m3u8 (#EXT-X-STREAM-INF) to its best muxed child media playlist
+                // when no separate TYPE=AUDIO rendition is declared, so 1DM+ downloads cleanly.
+                val playlistText = masterBody
+                if (!dnsFailed && !htmlTrap && isM3u8 &&
+                    !playlistText.isNullOrBlank() &&
+                    playlistText.contains("#EXT-X-STREAM-INF", ignoreCase = true)
+                ) {
+                    val hasSeparateAudio = Regex(
+                        "(?i)#EXT-X-MEDIA:[^\\r\\n]*TYPE=AUDIO[^\\r\\n]*URI=\"[^\"]+\""
+                    ).containsMatchIn(playlistText)
+                    if (!hasSeparateAudio) {
+                        val pLines = playlistText.lines()
+                        var bestBw = -1L
+                        var bestUri: String? = null
+                        var i = 0
+                        while (i < pLines.size) {
+                            val line = pLines[i].trim()
+                            if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                                val bw = Regex("(?i)BANDWIDTH=(\\d+)")
+                                    .find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                                var j = i + 1
+                                while (j < pLines.size) {
+                                    val candidate = pLines[j].trim()
+                                    if (candidate.isNotEmpty() && !candidate.startsWith("#")) {
+                                        if (bw >= bestBw) {
+                                            bestBw = bw
+                                            bestUri = candidate
+                                        }
+                                        i = j
+                                        break
+                                    }
+                                    j++
+                                }
+                            }
+                            i++
+                        }
+                        if (!bestUri.isNullOrBlank()) {
+                            val resolvedVariant = runCatching {
+                                java.net.URI(finalUrl).resolve(bestUri).toString()
+                            }.getOrNull()
+                            if (!resolvedVariant.isNullOrBlank()) {
+                                finalUrl = resolvedVariant
+                            }
+                        }
+                    }
                 }
 
                 // For non-HLS direct files with Referer/Origin, check if CDN accepts clean headers
