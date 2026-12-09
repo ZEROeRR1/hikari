@@ -1047,33 +1047,13 @@ class PlayerActivity : ComponentActivity() {
     private var serverChooserDialog: Dialog? = null
 
     private fun notifySourcesChanged() {
-        // Every source list the player ever holds passes through here, and the
-        // servers' own NAMES are the only quality data this app gets
-        // ("MovieBlast 1080p", "4KHDHub 2160p") — so this is where the best of
-        // them is filed for the title, for the poster's optional quality badge to
-        // read back (see [com.hikari.app.data.TitleQuality]). The player used to
-        // record it only when the user switched EPISODE, which is why a title
-        // that was simply played showed no badge on its poster.
-        rememberTitleQuality()
         // A torrent row warms its engine + peers while the user is still
         // choosing (see [maybePrefetchTorrent]): by the tap it is instant.
         // Guarded and session-keyed inside; safe from any thread.
         maybePrefetchTorrent()
-        // A server that lands late may be the one that carries the default audio. Posted to the
-        // main looper (this runs on background threads too), and a no-op once it has been used.
-        if (defaultAudio.isNotBlank()) {
-            rebuildHandler.post { if (renderedFirstFrame) applyDefaultAudio(allowServerSwitch = true) }
-        }
-        // Servers can be appended (and re-probed) from background threads, and a
-        // watcher touches views — always rebuild on the main looper.
-        //
-        // Coalesced: a search that lands ten servers in one go used to run the
-        // whole rebuild ten times back to back (every watcher re-created its
-        // chip strip and re-walked its list), which is what made scrolling the
-        // server list stutter while results were still arriving — and what made
-        // the app feel briefly heavy right after coming back from the player,
-        // when the sweep lands its results. One rebuild per [REBUILD_COALESCE_MS]
-        // is imperceptible and costs a fraction of the work.
+        // Coalesced: rememberTitleQuality(), default-audio check, and UI chooser
+        // rebuilds all run at most once per [REBUILD_COALESCE_MS] instead of
+        // churning allocations and re-inflating views on every provider batch.
         if (rebuildPosted) return
         rebuildPosted = true
         rebuildHandler.removeCallbacks(rebuildSources)
@@ -1101,12 +1081,17 @@ class PlayerActivity : ComponentActivity() {
 
     private val rebuildSources = Runnable {
         rebuildPosted = false
+        rememberTitleQuality()
+        if (defaultAudio.isNotBlank() && renderedFirstFrame) {
+            applyDefaultAudio(allowServerSwitch = true)
+        }
         sourcesWatchers.toList().forEach { runCatching { it() } }
     }
 
     /** How long bursts of new servers are gathered before the open choosers are
-     *  rebuilt (see [notifySourcesChanged]). */
-    private val REBUILD_COALESCE_MS = 250L
+     *  rebuilt (see [notifySourcesChanged]). Higher coalesce window prevents
+     *  main-thread view-inflation storms and system UI lag during big sweeps. */
+    private val REBUILD_COALESCE_MS = 650L
 
     /** The detail screen's live-search session id, when the player was opened
      *  through it. Lets a player whose every server has died ask the still-
@@ -3788,6 +3773,7 @@ class PlayerActivity : ComponentActivity() {
                         }
                     }
                 }
+                var sessionWarmedCount = 0
                 StreamsLive.flow(liveId).collect { incoming ->
                     if (incoming.isEmpty()) return@collect
                     val have = sources.map { it.identityKey() }.toHashSet()
@@ -3797,12 +3783,16 @@ class PlayerActivity : ComponentActivity() {
                     if (fresh.isEmpty()) return@collect
                     sources = sources + fresh
                     notifySourcesChanged()
-                    // Warm only a small bounded slice of new servers so heavy multi-provider
-                    // searches don't saturate memory, sockets, or threads.
-                    val warmSlice = fresh.filter { !it.isTorrent && it.url.isNotBlank() }.take(8)
-                    if (warmSlice.isNotEmpty() && !downloadPickMode) {
-                        lifecycleScope.launch(Dispatchers.IO) {
-                            runCatching { StreamProbe.warm(warmSlice.map { it.toStreamSource() }) }
+                    // Cap total warmed servers per session (max 8) and skip warming once
+                    // playback has rendered its first frame to prevent RAM/socket exhaustion.
+                    if (!downloadPickMode && !renderedFirstFrame && sessionWarmedCount < 8) {
+                        val remaining = 8 - sessionWarmedCount
+                        val warmSlice = fresh.filter { !it.isTorrent && it.url.isNotBlank() }.take(remaining)
+                        if (warmSlice.isNotEmpty()) {
+                            sessionWarmedCount += warmSlice.size
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                runCatching { StreamProbe.warm(warmSlice.map { it.toStreamSource() }) }
+                            }
                         }
                     }
                     // A stalled server (see [awaitReplacementForStalledServer])
@@ -3883,7 +3873,7 @@ class PlayerActivity : ComponentActivity() {
         // holding network bandwidth) while the user chooses a server is pure
         // waste.
         if (!downloadPickMode && sources.isNotEmpty()) lifecycleScope.launch(Dispatchers.IO) {
-            val bounded = sources.filter { !it.isTorrent && it.url.isNotBlank() }.take(12)
+            val bounded = sources.filter { !it.isTorrent && it.url.isNotBlank() }.take(6)
             if (bounded.isNotEmpty()) runCatching { StreamProbe.warm(bounded.map { it.toStreamSource() }) }
         }
 
