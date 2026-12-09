@@ -21350,6 +21350,21 @@ class PlayerActivity : ComponentActivity() {
                 var htmlTrap = false
                 var isM3u8 = rawSrc.isM3u8 || candidateUrl.contains(".m3u8", true)
                 var chosenHeaders: Map<String, String> = baseHeaders
+                var masterBody: String? = null
+
+                fun mergeResponseCookies(resp: okhttp3.Response, current: Map<String, String>): Map<String, String> {
+                    val setCookies = resp.headers("Set-Cookie")
+                        .mapNotNull { it.substringBefore(';').trim().takeIf { c -> c.contains('=') } }
+                    if (setCookies.isEmpty()) return current
+                    val out = LinkedHashMap<String, String>(current)
+                    val existingKey = out.keys.firstOrNull { it.equals("Cookie", ignoreCase = true) } ?: "Cookie"
+                    val existing = out[existingKey].orEmpty()
+                    val merged = (existing.split(';').map { it.trim() }.filter { it.isNotEmpty() } + setCookies)
+                        .distinctBy { it.substringBefore('=') }
+                        .joinToString("; ")
+                    out[existingKey] = merged
+                    return out
+                }
 
                 try {
                     val reqB = okhttp3.Request.Builder().url(candidateUrl)
@@ -21362,18 +21377,33 @@ class PlayerActivity : ComponentActivity() {
                         if (landed.isNotBlank()) finalUrl = landed
                         contentType = resp.header("Content-Type").orEmpty().lowercase()
                         val code = resp.code
+                        chosenHeaders = mergeResponseCookies(resp, chosenHeaders)
                         if (contentType.contains("mpegurl") || finalUrl.contains(".m3u8", true)) {
                             isM3u8 = true
                         }
                         if (contentType.contains("text/html")) {
-                            val snippet = runCatching {
-                                resp.peekBody(2048L).string()
+                            val htmlBody = runCatching {
+                                resp.peekBody(131_072L).string()
                             }.getOrDefault("")
-                            if (snippet.contains("#EXTM3U", ignoreCase = true)) {
+                            if (htmlBody.contains("#EXTM3U", ignoreCase = true)) {
                                 isM3u8 = true
                             } else {
-                                htmlTrap = true
+                                // Try extracting a direct media URL embedded in the HTML wrapper page
+                                val embedded = Regex(
+                                    """https?://[^"'\s<>)]+(?:\.(?:m3u8|mp4|mkv|webm|mov)(?:\?[^"'\s<>)]*)?|googleusercontent\.com/[^"'\s<>)]+)""",
+                                    RegexOption.IGNORE_CASE,
+                                ).find(htmlBody)?.value?.replace("&amp;", "&")
+                                if (!embedded.isNullOrBlank()) {
+                                    finalUrl = embedded
+                                    isM3u8 = embedded.contains(".m3u8", true)
+                                    htmlTrap = false
+                                } else {
+                                    htmlTrap = true
+                                }
                             }
+                        }
+                        if (isM3u8 && (resp.isSuccessful || code == 206)) {
+                            masterBody = runCatching { resp.peekBody(262_144L).string() }.getOrNull()
                         }
                         // If a hotlink-protected .m3u8 rejected with 401/403 and had no Referer,
                         // synthesize Referer/Origin from the stream host and test once so 1DM gets a working header set.
@@ -21397,7 +21427,10 @@ class PlayerActivity : ComponentActivity() {
                                 runCatching {
                                     followClient.newCall(retryReq.build()).execute().use { r2 ->
                                         if (r2.isSuccessful || r2.code == 206) {
-                                            chosenHeaders = synth
+                                            chosenHeaders = mergeResponseCookies(r2, synth)
+                                            if (isM3u8) {
+                                                masterBody = runCatching { r2.peekBody(262_144L).string() }.getOrNull()
+                                            }
                                         }
                                     }
                                 }
@@ -21408,6 +21441,88 @@ class PlayerActivity : ComponentActivity() {
                     dnsFailed = true
                 } catch (_: Throwable) {
                     // Network hiccup during pre-check — fall through with best known URL & headers
+                }
+
+                // If the server returned an HTML wrapper page and simple regex didn't find a direct link,
+                // try StreamProbe and FallbackResolver once before giving up (handles embed/download pages).
+                if (!dnsFailed && htmlTrap) {
+                    val probed = runCatching {
+                        withTimeoutOrNull(4_000L) {
+                            StreamProbe.resolve(finalUrl, chosenHeaders)
+                        }
+                    }.getOrNull()
+                    if (probed != null && probed.url.isNotBlank()) {
+                        finalUrl = probed.url
+                        isM3u8 = probed.mime == MimeTypes.APPLICATION_M3U8 || finalUrl.contains(".m3u8", true)
+                        htmlTrap = false
+                    } else {
+                        val refVal = chosenHeaders.entries
+                            .firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+                        val embedFound = runCatching {
+                            withTimeoutOrNull(4_000L) {
+                                com.hikari.app.cs3.FallbackResolver.resolveEmbedUrl(finalUrl, referer = refVal)
+                            }
+                        }.getOrNull().orEmpty().firstOrNull { it.url.startsWith("http", true) }
+                        if (embedFound != null) {
+                            finalUrl = embedFound.url
+                            isM3u8 = embedFound.isM3u8 || finalUrl.contains(".m3u8", true)
+                            if (embedFound.headers.isNotEmpty()) {
+                                val merged = LinkedHashMap<String, String>(chosenHeaders)
+                                embedFound.headers.forEach { (k, v) ->
+                                    if (k.isNotBlank() && v.isNotBlank()) merged[k] = v
+                                }
+                                chosenHeaders = merged
+                            }
+                            htmlTrap = false
+                        }
+                    }
+                }
+
+                // Resolve master.m3u8 (#EXT-X-STREAM-INF) directly to its best child media playlist URL
+                // so 1DM+ downloads the actual media playlist instead of choking on a multi-variant master.m3u8.
+                val playlistText = masterBody
+                if (!dnsFailed && !htmlTrap && isM3u8 &&
+                    !playlistText.isNullOrBlank() &&
+                    playlistText.contains("#EXT-X-STREAM-INF", ignoreCase = true)
+                ) {
+                    val hasSeparateAudio = Regex(
+                        "(?i)#EXT-X-MEDIA:[^\\r\\n]*TYPE=AUDIO[^\\r\\n]*URI=\"[^\"]+\""
+                    ).containsMatchIn(playlistText)
+                    if (!hasSeparateAudio) {
+                        val pLines = playlistText.lines()
+                        var bestBw = -1L
+                        var bestUri: String? = null
+                        var i = 0
+                        while (i < pLines.size) {
+                            val line = pLines[i].trim()
+                            if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                                val bw = Regex("(?i)BANDWIDTH=(\\d+)")
+                                    .find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                                var j = i + 1
+                                while (j < pLines.size) {
+                                    val candidate = pLines[j].trim()
+                                    if (candidate.isNotEmpty() && !candidate.startsWith("#")) {
+                                        if (bw >= bestBw) {
+                                            bestBw = bw
+                                            bestUri = candidate
+                                        }
+                                        i = j
+                                        break
+                                    }
+                                    j++
+                                }
+                            }
+                            i++
+                        }
+                        if (!bestUri.isNullOrBlank()) {
+                            val resolvedVariant = runCatching {
+                                java.net.URI(finalUrl).resolve(bestUri).toString()
+                            }.getOrNull()
+                            if (!resolvedVariant.isNullOrBlank()) {
+                                finalUrl = resolvedVariant
+                            }
+                        }
+                    }
                 }
 
                 // For non-HLS direct files with Referer/Origin, check if CDN accepts clean headers
