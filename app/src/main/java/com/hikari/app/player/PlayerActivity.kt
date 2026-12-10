@@ -3151,20 +3151,9 @@ class PlayerActivity : ComponentActivity() {
         // introduced PiP).
         val pipBtn = findViewById<TextView>(R.id.pip_btn)
         if (Build.VERSION.SDK_INT >= 26) {
+            registerPipReceiver()
             pipBtn?.setOnClickListener { enterPip() }
-            if (Build.VERSION.SDK_INT >= 31) {
-                // API 31+ prefers setAutoEnterEnabled over onUserLeaveHint so
-                // the enter fires exactly once — but only when PiP is actually
-                // allowed (see isPipAllowedNow): with PiP turned off at OS level
-                // a doomed auto-enter attempt is what flashed a PiP window and
-                // had the dismiss check finish the player behind the user's back.
-                setPictureInPictureParams(
-                    PictureInPictureParams.Builder()
-                        .setAspectRatio(Rational(16, 9))
-                        .setAutoEnterEnabled(isPipAllowedNow())
-                        .build()
-                )
-            }
+            updatePipParams()
         } else {
             pipBtn?.visibility = View.GONE
         }
@@ -4100,6 +4089,101 @@ class PlayerActivity : ComponentActivity() {
      *  video's actual aspect ratio (16:9 until the video is known), so the
      *  user gets a properly-proportioned mini window instead of letterboxed
      *  bars. No-ops when already in PiP or when the source is audio-only. */
+    private var pipReceiverRegistered = false
+
+    private val pipControlReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != "com.hikari.app.PIP_CONTROL") return
+            val p = player ?: return
+            when (intent.getIntExtra("control_type", 0)) {
+                1 -> {
+                    val target = (p.currentPosition - 10_000L).coerceAtLeast(0L)
+                    p.seekTo(target)
+                }
+                2 -> {
+                    if (p.isPlaying) p.pause() else p.play()
+                    updatePipParams()
+                }
+                3 -> {
+                    val dur = p.duration
+                    val target = if (dur > 0L) {
+                        (p.currentPosition + 10_000L).coerceAtMost(dur)
+                    } else {
+                        p.currentPosition + 10_000L
+                    }
+                    p.seekTo(target)
+                }
+            }
+        }
+    }
+
+    private fun registerPipReceiver() {
+        if (Build.VERSION.SDK_INT < 26 || pipReceiverRegistered) return
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                pipControlReceiver,
+                android.content.IntentFilter("com.hikari.app.PIP_CONTROL"),
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            pipReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterPipReceiver() {
+        if (!pipReceiverRegistered) return
+        runCatching { unregisterReceiver(pipControlReceiver) }
+        pipReceiverRegistered = false
+    }
+
+    private fun buildPipParams(forceAutoEnter: Boolean? = null): PictureInPictureParams {
+        val p = player
+        val rawW = p?.videoSize?.width ?: 0
+        val rawH = p?.videoSize?.height ?: 0
+        val ratio = if (rawW > 0 && rawH > 0) {
+            val r = rawW.toFloat() / rawH.toFloat()
+            if (r in 0.42f..2.38f) Rational(rawW, rawH) else Rational(16, 9)
+        } else {
+            Rational(16, 9)
+        }
+        val piFlags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+        fun makeAction(reqCode: Int, controlType: Int, iconRes: Int, title: String): android.app.RemoteAction {
+            val intent = Intent("com.hikari.app.PIP_CONTROL")
+                .setPackage(packageName)
+                .putExtra("control_type", controlType)
+            val pending = android.app.PendingIntent.getBroadcast(this, reqCode, intent, piFlags)
+            return android.app.RemoteAction(
+                android.graphics.drawable.Icon.createWithResource(this, iconRes),
+                title,
+                title,
+                pending,
+            )
+        }
+        val isPlayingNow = p?.isPlaying == true
+        val actions = listOf(
+            makeAction(101, 1, android.R.drawable.ic_media_rew, "Rewind 10s"),
+            makeAction(
+                102,
+                2,
+                if (isPlayingNow) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+                if (isPlayingNow) "Pause" else "Play",
+            ),
+            makeAction(103, 3, android.R.drawable.ic_media_ff, "Forward 10s"),
+        )
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(ratio)
+            .setActions(actions)
+        if (Build.VERSION.SDK_INT >= 31) {
+            builder.setAutoEnterEnabled(forceAutoEnter ?: isPipAllowedNow())
+        }
+        return builder.build()
+    }
+
+    private fun updatePipParams() {
+        if (Build.VERSION.SDK_INT < 26 || isFinishing || isDestroyed) return
+        runCatching { setPictureInPictureParams(buildPipParams()) }
+    }
+
     @Suppress("DEPRECATION")
     private fun enterPip() {
         if (Build.VERSION.SDK_INT < 26 || inPip) return
@@ -4113,14 +4197,8 @@ class PlayerActivity : ComponentActivity() {
             Toast.makeText(this, I18n.t("No video track to keep in the background"), Toast.LENGTH_SHORT).show()
             return
         }
-        val builder = PictureInPictureParams.Builder()
-        val ratio = if (p.videoSize.width > 0 && p.videoSize.height > 0) {
-            Rational(p.videoSize.width, p.videoSize.height)
-        } else Rational(16, 9)
-        builder.setAspectRatio(ratio)
-        if (Build.VERSION.SDK_INT >= 31) builder.setAutoEnterEnabled(true)
         try {
-            enterPictureInPictureMode(builder.build())
+            enterPictureInPictureMode(buildPipParams(forceAutoEnter = true))
         } catch (t: Throwable) {
             Toast.makeText(this, I18n.t("Picture-in-picture unavailable"), Toast.LENGTH_SHORT).show()
         }
@@ -19655,6 +19733,7 @@ class PlayerActivity : ComponentActivity() {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             playHint?.visibility = if (isPlaying) View.GONE else View.VISIBLE
             syncDualAudio()
+            if (Build.VERSION.SDK_INT >= 26) updatePipParams()
         }
 
         // Any seek (seek bar, controller, headset) lands here — keep the
@@ -22153,15 +22232,8 @@ class PlayerActivity : ComponentActivity() {
         // Re-assert the auto-enter permission every return: the user can flip
         // PiP for Hikari in OS settings while the app is alive, and stale
         // params would auto-enter into a denial (or miss an allowed enter).
-        if (Build.VERSION.SDK_INT >= 31) {
-            runCatching {
-                setPictureInPictureParams(
-                    PictureInPictureParams.Builder()
-                        .setAspectRatio(Rational(16, 9))
-                        .setAutoEnterEnabled(isPipAllowedNow())
-                        .build()
-                )
-            }
+        if (Build.VERSION.SDK_INT >= 26) {
+            updatePipParams()
         }
         hideSystemUi()
         // The remote's targets are set up once the whole window exists (see
@@ -22264,6 +22336,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        unregisterPipReceiver()
         // Dub audio: free the engine only if it was ever created (it is lazy).
         if (dubEngineLazy.isInitialized()) runCatching { dubEngineLazy.value.release() }
         dubResumeJob?.cancel()
