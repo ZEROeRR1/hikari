@@ -534,6 +534,10 @@ class AppStore(private val ctx: Context) {
         val SEARCH_STREMIO_IDS = stringSetPreferencesKey("searchStremioIds")
         val SEARCH_FAMILY_IDS = stringSetPreferencesKey("searchFamilyIds")
         val PLAY_SCOPE_ASK = booleanPreferencesKey("playScopeAsk")
+        val SERVER_EXCLUDE_4K = booleanPreferencesKey("serverExclude4k")
+        val SERVER_EXCLUDE_CAM = booleanPreferencesKey("serverExcludeCam")
+        val SERVER_EXCLUDE_3D = booleanPreferencesKey("serverExclude3d")
+        val SERVER_FILTER_FALLBACK = booleanPreferencesKey("serverFilterFallback")
         val IPTV_GROUP_MODE = stringPreferencesKey("iptvGroupMode")
          val TRACKER_SERVER_SEARCH_ALL = booleanPreferencesKey("trackerServerSearchAll")
          val TRACKER_NUVIO_SEARCH_ALL = booleanPreferencesKey("trackerNuvioSearchAll")
@@ -655,6 +659,7 @@ class AppStore(private val ctx: Context) {
             K.FULLSCREEN_OFF.name,
             K.APP_ICON.name,
             K.PERF_MODE.name,
+            K.SERVER_EXCLUDE_4K.name,
         )
 
         /** True when [key] (a stored preference's name) must not leave the
@@ -1716,6 +1721,44 @@ class AppStore(private val ctx: Context) {
 
     suspend fun setPlayScopeAsk(ask: Boolean) {
         write("PLAY_SCOPE_ASK") { it[K.PLAY_SCOPE_ASK] = ask }
+    }
+
+    // ---- Server search quality / rip exclusions (Settings → Playback & Servers) ----
+
+    fun serverExclude4kFlow(): Flow<Boolean> =
+        store.data.map { it[K.SERVER_EXCLUDE_4K] ?: false }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    suspend fun serverExclude4k(): Boolean = serverExclude4kFlow().first()
+
+    suspend fun setServerExclude4k(exclude: Boolean) {
+        write("SERVER_EXCLUDE_4K") { it[K.SERVER_EXCLUDE_4K] = exclude }
+    }
+
+    fun serverExcludeCamFlow(): Flow<Boolean> =
+        store.data.map { it[K.SERVER_EXCLUDE_CAM] ?: false }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    suspend fun serverExcludeCam(): Boolean = serverExcludeCamFlow().first()
+
+    suspend fun setServerExcludeCam(exclude: Boolean) {
+        write("SERVER_EXCLUDE_CAM") { it[K.SERVER_EXCLUDE_CAM] = exclude }
+    }
+
+    fun serverExclude3dFlow(): Flow<Boolean> =
+        store.data.map { it[K.SERVER_EXCLUDE_3D] ?: false }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    suspend fun serverExclude3d(): Boolean = serverExclude3dFlow().first()
+
+    suspend fun setServerExclude3d(exclude: Boolean) {
+        write("SERVER_EXCLUDE_3D") { it[K.SERVER_EXCLUDE_3D] = exclude }
+    }
+
+    fun serverFilterFallbackFlow(): Flow<Boolean> =
+        store.data.map { it[K.SERVER_FILTER_FALLBACK] ?: true }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    suspend fun serverFilterFallback(): Boolean = serverFilterFallbackFlow().first()
+
+    suspend fun setServerFilterFallback(fallback: Boolean) {
+        write("SERVER_FILTER_FALLBACK") { it[K.SERVER_FILTER_FALLBACK] = fallback }
     }
 
     // ---- Server search time (Settings → Playback & Servers) ----
