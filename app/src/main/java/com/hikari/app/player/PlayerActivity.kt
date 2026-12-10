@@ -4092,7 +4092,7 @@ class PlayerActivity : ComponentActivity() {
     private var pipReceiverRegistered = false
 
     private val pipControlReceiver = object : android.content.BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
+        override fun onReceive(context: android.content.Context?, intent: android.content.Intent?) {
             if (intent?.action != "com.hikari.app.PIP_CONTROL") return
             val p = player ?: return
             when (intent.getIntExtra("control_type", 0)) {
@@ -4148,7 +4148,7 @@ class PlayerActivity : ComponentActivity() {
         }
         val piFlags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
         fun makeAction(reqCode: Int, controlType: Int, iconRes: Int, title: String): android.app.RemoteAction {
-            val intent = Intent("com.hikari.app.PIP_CONTROL")
+            val intent = android.content.Intent("com.hikari.app.PIP_CONTROL")
                 .setPackage(packageName)
                 .putExtra("control_type", controlType)
             val pending = android.app.PendingIntent.getBroadcast(this, reqCode, intent, piFlags)
