@@ -3998,21 +3998,27 @@ class PlayerActivity : ComponentActivity() {
         // most promising from its name. The searches warm every source as it
         // arrives (StreamProbe.warmAsync / warm), so by the time playback commits
         // the fastest host is usually already verified.
+        val bestByRank = { list: List<PlayerSource> ->
+            list.maxByOrNull { com.hikari.app.data.ServerRanker.score(it.providerId, it.name, it.url) }
+        }
         val verified = sources.filterIndexed { _, s -> healthy(s) && s.probeVerified() }
         if (verified.isNotEmpty()) {
-            val originVerified = verified.firstOrNull { it.isFromOrigin() }
+            val originVerified = bestByRank(verified.filter { it.isFromOrigin() })
             if (originVerified != null) return sources.indexOf(originVerified)
-            return sources.indexOf(verified.first())
+            val bestVerified = bestByRank(verified) ?: verified.first()
+            return sources.indexOf(bestVerified)
         }
         // "If I am on MovieBox, play MovieBox's server first": among the servers
-        // that can actually play, the one from the extension the title was
-        // opened from wins. This is the same preference the detail screen's
-        // search applies (the origin is asked first) — it just also has to be
-        // honoured at the moment playback commits to a row.
-        val origin = sources.indexOfFirst { it.isFromOrigin() && healthy(it) }
-        if (origin >= 0) return origin
-        val i = sources.indexOfFirst { healthy(it) }
-        return if (i >= 0) i else 0
+        // that can actually play, the highest-ranked one from the origin extension wins.
+        val originList = sources.filter { it.isFromOrigin() && healthy(it) }
+        if (originList.isNotEmpty()) {
+            return sources.indexOf(bestByRank(originList) ?: originList.first())
+        }
+        val healthyList = sources.filter { healthy(it) }
+        if (healthyList.isNotEmpty()) {
+            return sources.indexOf(bestByRank(healthyList) ?: healthyList.first())
+        }
+        return 0
     }
 
     /** Starts playback — or, when the "don't play directly" setting is on,
@@ -19711,7 +19717,13 @@ class PlayerActivity : ComponentActivity() {
             // Playback actually started — persist this server + the header
             // variant that got us here, so the next replay of this video jumps
             // straight onto it (no re-probe, no header trial-and-error).
-            sources.getOrNull(currentIndex)?.let { rememberPlayedSource(currentIndex, it) }
+            sources.getOrNull(currentIndex)?.let { src ->
+                rememberPlayedSource(currentIndex, src)
+                if (!src.local) {
+                    val startMs = (android.os.SystemClock.elapsedRealtime() - serverStartAtMs).coerceAtLeast(0L)
+                    com.hikari.app.data.ServerRanker.recordSuccess(src.providerId, src.name, src.url, startMs)
+                }
+            }
             com.hikari.app.data.Logs.log(
                 "Player",
                 "playing ${sources.getOrNull(currentIndex)?.name ?: "?"} " +
@@ -19879,6 +19891,16 @@ class PlayerActivity : ComponentActivity() {
             // failover path; a late answer changes nothing.
             // A loopback HTTP 400 is the same class (the proxy refused the
             // request instead of serving garbage): diagnose it identically.
+            sources.getOrNull(currentIndex)?.let { failedSrc ->
+                if (!failedSrc.local) {
+                    com.hikari.app.data.ServerRanker.recordFailure(
+                        failedSrc.providerId,
+                        failedSrc.name,
+                        failedSrc.url,
+                        weight = if (renderedFirstFrame) 0.45f else 1.15f,
+                    )
+                }
+            }
             val diagUrl = sources.getOrNull(currentIndex)?.url.orEmpty()
             val diagLoopback400 = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
                 httpStatusOf(details) == 400 && isLoopbackHost(diagUrl)
@@ -21623,6 +21645,7 @@ class PlayerActivity : ComponentActivity() {
             }
 
             if (prep.dnsFailed) {
+                com.hikari.app.data.ServerRanker.recordFailure(rawSrc.providerId, rawSrc.name, rawSrc.url, weight = 1.5f)
                 Toast.makeText(
                     this@PlayerActivity,
                     I18n.t("Host could not be resolved for 1DM — try the built-in downloader or another server."),
@@ -21632,6 +21655,7 @@ class PlayerActivity : ComponentActivity() {
                 return@launch
             }
             if (prep.htmlTrap) {
+                com.hikari.app.data.ServerRanker.recordFailure(rawSrc.providerId, rawSrc.name, rawSrc.url, weight = 1.5f)
                 Toast.makeText(
                     this@PlayerActivity,
                     I18n.t("This server returned a webpage instead of a direct file — use the built-in downloader."),
@@ -21640,6 +21664,7 @@ class PlayerActivity : ComponentActivity() {
                 leaveAfterDownloadPick()
                 return@launch
             }
+            com.hikari.app.data.ServerRanker.recordSuccess(rawSrc.providerId, rawSrc.name, prep.src.url, startupMs = 1_500L, weight = 0.85f)
             launchExternalManagerWithHeaders(prep.src, prep.headers)
         }
     }
