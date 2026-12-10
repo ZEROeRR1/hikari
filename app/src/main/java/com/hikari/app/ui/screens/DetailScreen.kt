@@ -2678,9 +2678,11 @@ fun DetailScreen(
                             val originFirst = vm.originStreamsFast(mm, epForSearch)
                             if (originFirst.isNotEmpty()) {
                                 found = originFirst
-                                onUi { streams = originFirst }
+                                if (!(launched.get() || playerLaunched)) {
+                                    onUi { streams = originFirst }
+                                }
                                 val originPlayable = playableEvery(originFirst)
-                                StreamProbe.warmAsync(originPlayable)
+                                StreamProbe.warmAsync(originPlayable.take(4))
                                 StreamsLive.setStatus(
                                     sid,
                                     "Found " + originPlayable.size + " fresh server" +
@@ -2692,9 +2694,11 @@ fun DetailScreen(
                         val fresh = vm.getStreams(epForSearch, force = true)
                         if (fresh.isNotEmpty()) {
                             found = fresh
-                            onUi { streams = fresh }
+                            if (!(launched.get() || playerLaunched)) {
+                                onUi { streams = fresh }
+                            }
                             val freshPlayable = playableEvery(fresh)
-                            StreamProbe.warmAsync(freshPlayable)
+                            StreamProbe.warmAsync(freshPlayable.take(4))
                             StreamsLive.setStatus(
                                 sid,
                                 "Found " + freshPlayable.size + " fresh server" +
@@ -2731,15 +2735,27 @@ fun DetailScreen(
                 }
                 // Live feed: start the instant a playable server appears — unless a
                 // preferred server is remembered, in which case keep waiting for it.
+                val warmedUrls = HashSet<String>()
+                var warmedCount = 0
                 val feed = launch {
                     vm.liveStreams.collect { current ->
                         val playable = playableEvery(current)
                         if (playable.isEmpty()) return@collect
                         found = current
-                        onUi { streams = current }
-                        // Resolve wrapper URLs ahead of playback so "Select server"
-                        // and any failover are instant.
-                        StreamProbe.warmAsync(playable)
+                        if (!(launched.get() || playerLaunched)) {
+                            onUi { streams = current }
+                        }
+                        // Cap background warming to 4 unique servers per search so long
+                        // multi-extension sweeps don't spike RAM/sockets and close the page.
+                        if (warmedCount < 4) {
+                            val slice = playable
+                                .filter { !it.isTorrent && it.url.isNotBlank() && warmedUrls.add(it.url) }
+                                .take(4 - warmedCount)
+                            if (slice.isNotEmpty()) {
+                                warmedCount += slice.size
+                                StreamProbe.warmAsync(slice)
+                            }
+                        }
                         StreamsLive.setStatus(
                             sid,
                             if (launched.get() || playerLaunched) {
@@ -2800,10 +2816,20 @@ fun DetailScreen(
                 if (final.isNotEmpty() || found.isEmpty()) found = final
                 onUi {
                     loadingStreams = false
-                    streams = found
+                    if (!(launched.get() || playerLaunched)) {
+                        streams = found
+                    }
                 }
                 val playable = playableEvery(found)
-                StreamProbe.warmAsync(playable)
+                if (warmedCount < 4) {
+                    val slice = playable
+                        .filter { !it.isTorrent && it.url.isNotBlank() && warmedUrls.add(it.url) }
+                        .take(4 - warmedCount)
+                    if (slice.isNotEmpty()) {
+                        warmedCount += slice.size
+                        StreamProbe.warmAsync(slice)
+                    }
+                }
                 if (launched.get() || playerLaunched) {
                     // Player is up (or already was) — close the sheet and hand it the
                     // complete list.
