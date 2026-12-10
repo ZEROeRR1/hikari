@@ -2201,6 +2201,10 @@ fun DetailScreen(
     val askServerFlow = remember { app.store.askServerOnPlayFlow() }
     val askServerOnPlay by askServerFlow.collectAsState(initial = false)
     val playScopeAskOn by remember { app.store.playScopeAskFlow() }.collectAsState(initial = false)
+    val exclude4k by remember { app.store.serverExclude4kFlow() }.collectAsState(initial = false)
+    val excludeCam by remember { app.store.serverExcludeCamFlow() }.collectAsState(initial = false)
+    val exclude3d by remember { app.store.serverExclude3dFlow() }.collectAsState(initial = false)
+    val filterFallback by remember { app.store.serverFilterFallbackFlow() }.collectAsState(initial = true)
     var scopeAskShow by remember { mutableStateOf(false) }
     var scopeAskPending by remember { mutableStateOf<Triple<Episode?, Long, Boolean>?>(null) }
     var scopeAskArmed by remember { mutableStateOf(false) }
@@ -2553,15 +2557,30 @@ fun DetailScreen(
         var lookupComplete = false
         // Set when the search threw: shown instead of a false "found nothing".
         var problemNote: String? = null
+        val regex480p = Regex("(?i)\\b(854x480|480p?)\\b")
+        val regex4k = Regex("(?i)\\b(4k|2160p?|uhd|3840x2160)\\b")
+        val regexCam = Regex("(?i)\\b(cam|camrip|hdcam|hd-?cam|ts|hdts|hd-?ts|telesync|telecine|tc|dvdscr|screener|r5|pre-?dvd)\\b")
+        val regex3d = Regex("(?i)\\b(3d|hsbs|sbs|half-?sbs|half-?ou|h-?ou)\\b")
         val playableEvery = { list: List<StreamSource> ->
             val basic = list.filter { s ->
                 s.ytId == null && !s.externalUrl && (s.url.isNotBlank() || s.isTorrent) &&
                     (narrowTo == null || s.providerId.isBlank() || s.providerId == narrowTo)
             }
-            basic.sortedWith(
+            val filtered = if (!exclude4k && !excludeCam && !exclude3d) {
+                basic
+            } else {
+                val kept = basic.filter { s ->
+                    val hay = s.name + " " + s.details + " " + s.url
+                    !(exclude4k && regex4k.containsMatchIn(hay)) &&
+                        !(excludeCam && regexCam.containsMatchIn(hay)) &&
+                        !(exclude3d && regex3d.containsMatchIn(hay))
+                }
+                if (kept.isNotEmpty() || !filterFallback) kept else basic
+            }
+            filtered.sortedWith(
                 compareBy(
                     { if (!it.isTorrent && StreamProbe.isArchive(it.url)) 1 else 0 },
-                    { if (Regex("(?i)\\b(854x480|480p?)\\b").containsMatchIn(it.name + " " + it.details)) 0 else 1 },
+                    { if (regex480p.containsMatchIn(it.name + " " + it.details)) 0 else 1 },
                 )
             )
         }

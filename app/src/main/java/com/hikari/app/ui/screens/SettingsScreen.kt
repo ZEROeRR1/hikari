@@ -602,6 +602,7 @@ private fun searchSettings(rawQuery: String): List<SettingsSearchEntry> {
     section("sec-play-start", "Playback start", servers, "servers", null, "player.start", "playback start play first server wait")
     section("sec-ask-where", "Ask where to play", servers, "servers", null, "player.start", "ask where play extension selected scope choice")
     section("sec-server-search", "Server search", servers, "servers", null, null, "server search all extensions nuvio stremio cloudstream hikari anymex aniyomi skystream sora vega choose")
+    section("sec-server-filters", "Exclude from server search", servers, "servers", null, "servers.filters", "exclude filter 4k 2160p uhd cam hdcam ts telesync 3d quality rip")
     section("sec-tracker-servers", "Tracker servers", servers, "servers", null, null, "tracker servers search")
     section("sec-anime-meta", "Custom metadata tweaks", "Integrations", "integrations", "integrations.anime", null, "custom tweaks anime manga manhwa manhua pornhwa adult metadata anilist simkl episodes")
     section("sec-tmdb", "TMDB Enrichment", "Integrations", "integrations", "integrations.tmdb", "integrations.tmdb.main", "tmdb artwork metadata episodes credits")
@@ -867,6 +868,7 @@ fun SettingsScreen(nav: NavHostController) {
                 }
                 SettingsFolder.PLAYBACK_SERVERS -> {
                     item { SettingsCard(top = 2.dp) { ServerSearchCard(app) } }
+                    item { SettingsCard { ServerFiltersCard(app) } }
                     item { SettingsCard { TrackerServerSearchCard(app) } }
                     item { SettingsCard { ServerTimeoutCard(app) } }
                     item { SettingsCard { PlaybackStartCard(app) } }
@@ -5844,6 +5846,55 @@ private fun ServerSearchCard(app: HikariApp) {
 }
 
 /** One engine pill in the exception picker (see [ServerSearchCard]). */
+@Composable
+private fun ServerFiltersCard(app: HikariApp) {
+    val scope = rememberCoroutineScope()
+    val exclude4k by remember { app.store.serverExclude4kFlow() }.collectAsState(initial = false)
+    val excludeCam by remember { app.store.serverExcludeCamFlow() }.collectAsState(initial = false)
+    val exclude3d by remember { app.store.serverExclude3dFlow() }.collectAsState(initial = false)
+    val fallback by remember { app.store.serverFilterFallbackFlow() }.collectAsState(initial = true)
+    val active = buildList {
+        if (exclude4k) add("4K")
+        if (excludeCam) add("CAM/TS")
+        if (exclude3d) add("3D")
+    }
+    SettingsSection(
+        id = "servers.filters",
+        icon = Icons.Filled.Block,
+        title = tr("Exclude from server search"),
+        summary = if (active.isEmpty()) tr("Off — all qualities shown")
+        else tr("Hiding") + ": " + active.joinToString(", "),
+    ) {
+        SettingsToggle(
+            label = tr("Exclude 4K / 2160p / UHD"),
+            supporting = tr("Skip heavy 4K streams on phone (stays device-local, so TV can keep 4K on)"),
+            checked = exclude4k,
+            onCheckedChange = { on -> scope.launch { runCatching { app.store.setServerExclude4k(on) } } },
+        )
+        SettingsToggle(
+            label = tr("Exclude CAM / HDCAM / TS"),
+            supporting = tr("Skip CAM, HDCAM, HDTS, Telesync, Telecine and Screener rips"),
+            checked = excludeCam,
+            onCheckedChange = { on -> scope.launch { runCatching { app.store.setServerExcludeCam(on) } } },
+        )
+        SettingsToggle(
+            label = tr("Exclude 3D"),
+            supporting = tr("Skip 3D / HSBS / Half-OU releases"),
+            checked = exclude3d,
+            onCheckedChange = { on -> scope.launch { runCatching { app.store.setServerExclude3d(on) } } },
+        )
+        if (active.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            SettingsToggle(
+                label = tr("Fallback if no other servers"),
+                supporting = tr("Show excluded servers if a title has nothing else (e.g. brand-new releases)"),
+                checked = fallback,
+                onCheckedChange = { on -> scope.launch { runCatching { app.store.setServerFilterFallback(on) } } },
+            )
+        }
+    }
+}
+
 @Composable
 private fun ServerTimeoutCard(app: HikariApp) {
     val scope = rememberCoroutineScope()
