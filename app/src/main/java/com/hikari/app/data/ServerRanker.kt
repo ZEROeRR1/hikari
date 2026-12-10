@@ -41,11 +41,11 @@ object ServerRanker {
     private val stats = ConcurrentHashMap<String, Stat>()
 
     private val stripQualityRegex = Regex(
-        "(?i)\b(4k|2160p?|1440p?|1080p?|720p?|540p?|480p?|360p?|240p?|uhd|fhd|hd|sd|hdr10?\+?|dv|hevc|x265|x264|h265|h264|10bit|8bit|web-?dl|webrip|bluray|brrip|remux)\b"
+        """(?i)\b(4k|2160p?|1440p?|1080p?|720p?|540p?|480p?|360p?|240p?|uhd|fhd|hd|sd|hdr10?\+?|dv|hevc|x265|x264|h265|h264|10bit|8bit|web-?dl|webrip|bluray|brrip|remux)\b"""
     )
-    private val stripSizeRegex = Regex("(?i)\b\d+(?:\.\d+)?\s*(?:gb|mb|gib|mib)\b")
-    private val stripBracketsRegex = Regex("[\[\(\{][^\]\)\}]*[\]\)\}]")
-    private val nonAlnumRegex = Regex("[^a-z0-9]+")
+    private val stripSizeRegex = Regex("""(?i)\b\d+(?:\.\d+)?\s*(?:gb|mb|gib|mib)\b""")
+    private val stripBracketsRegex = Regex("""[\[\(\{][^\]\)\}]*[\]\)\}]""")
+    private val nonAlnumRegex = Regex("""[^a-z0-9]+""")
 
     private fun ensureLoaded() {
         if (loaded.get()) return
