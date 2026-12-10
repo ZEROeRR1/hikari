@@ -2581,6 +2581,7 @@ fun DetailScreen(
                 compareBy(
                     { if (!it.isTorrent && StreamProbe.isArchive(it.url)) 1 else 0 },
                     { if (regex480p.containsMatchIn(it.name + " " + it.details)) 0 else 1 },
+                    { -com.hikari.app.data.ServerRanker.score(it.providerId, it.name, it.url) },
                 )
             )
         }
