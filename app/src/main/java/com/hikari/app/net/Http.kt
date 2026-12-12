@@ -6,6 +6,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.MediaType.Companion.toMediaType
@@ -30,20 +31,34 @@ object Http {
     /** Same tuning, WITHOUT the Cloudflare interceptor — see [getQuiet]. */
     private lateinit var quietClient: OkHttpClient
 
+    private val tlsSpecs = listOf(
+        ConnectionSpec.MODERN_TLS,
+        ConnectionSpec.COMPATIBLE_TLS,
+        ConnectionSpec.CLEARTEXT,
+    )
+
     fun init() {
         client = OkHttpClient.Builder()
+            // Share PlayerHttp.cookieJar so session cookies set during extraction
+            // are automatically available when ExoPlayer / 1DM+ fetches the video.
+            .cookieJar(PlayerHttp.cookieJar)
+            .connectionSpecs(tlsSpecs)
             .followRedirects(true)
             .followSslRedirects(true)
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .addInterceptor { chain -> CloudflareVerifier.intercept(chain) }
             .dns(DohDns)
             .build()
         quietClient = OkHttpClient.Builder()
+            .cookieJar(PlayerHttp.cookieJar)
+            .connectionSpecs(tlsSpecs)
             .followRedirects(true)
             .followSslRedirects(true)
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .dns(DohDns)
             .build()
     }

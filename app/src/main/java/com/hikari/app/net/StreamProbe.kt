@@ -13,7 +13,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -190,13 +189,6 @@ object StreamProbe {
             val t0 = System.currentTimeMillis()
             val host = runCatching { java.net.URI(url).host ?: "-" }.getOrDefault("-")
             com.hikari.app.data.Logs.log("Probe", "resolve start host=$host urlLen=${url.length}")
-            // A "needs a browser check" record is deliberately NOT used to
-            // refuse a probe any more. It is a guess made from an earlier
-            // response, and refusing on it meant a server that had already
-            // played could stop resolving minutes later for no visible reason
-            // (the caller just gets null → "Playback failed"). The walk below
-            // already detects a real challenge for itself and records it, so
-            // nothing is lost by trying.
             ensureLoaded()
             cache[url]?.let { return@withContext it }
             val mine = CompletableDeferred<Resolved?>()
@@ -206,10 +198,6 @@ object StreamProbe {
             }
             try {
                 val deadline = System.currentTimeMillis() + RESOLVE_TIMEOUT_MS
-                // Fix 5: follow() does blocking socket reads that
-                // withTimeoutOrNull cannot interrupt on its own. Run it as a
-                // child task and cancel its Calls on timeout so the thread is
-                // actually freed instead of parking forever.
                 val task = bgScope.async {
                     resolveGate.withPermit { follow(url, headers, 0, deadline) }
                 }
@@ -244,8 +232,6 @@ object StreamProbe {
      *  they just discovered without waiting on the network. */
     fun warmAsync(sources: List<StreamSource>) {
         if (sources.isEmpty()) return
-        // Fix 3+6: coalesce overlapping warms — if one is already running,
-        // skip instead of piling a second 100-URL storm on top of it.
         if (!warmMutex.tryLock()) return
         bgScope.launch {
             try { runCatching { warm(sources) } }
@@ -283,12 +269,6 @@ object StreamProbe {
 
     private val ARCHIVE_EXTENSIONS = listOf(".zip", ".rar", ".7z", ".tar", ".gz", ".001")
 
-    /** True when a URL points at an ARCHIVE of a video rather than a video:
-     *  hubcloud hands out `.mkv.zip` links in quality mode, and no player can
-     *  play one directly. Such a source is kept (it is real content, just
-     *  wrapped) but must never be the server playback STARTS on — ExoPlayer can
-     *  only fail on it, which used to burn a whole prepare+error cycle before
-     *  the failover got to a real video. */
     fun isArchive(url: String): Boolean {
         if (url.isBlank()) return false
         val path = url.substringBefore('?').substringBefore('#').lowercase()
@@ -316,12 +296,8 @@ object StreamProbe {
             .filter { it.url.isNotBlank() && needsResolve(it.url, it.isTorrent, it.isM3u8, it.isMpd) }
         if (targets.isEmpty()) return
         ensureLoaded()
-        // Fix 2: verify only the head of the list (origin-first); the tail
-        // resolves on tap/failover. Full list still shows — this never filters.
         val pending = targets.filter { cache[it.url] == null }.take(WARM_TOP_N)
         if (pending.isEmpty()) return
-        // Fix 3: four at a time. Six × several concurrent warms × candidate
-        // races is the 60-worker storm in the OOM log.
         val sem = Semaphore(4)
         coroutineScope {
             pending.map { s ->
@@ -334,12 +310,16 @@ object StreamProbe {
 
     // ---- internals -------------------------------------------------------
 
-    /** Fetches [url] and classifies the head of the response; on a wrapper page
-     *  digs out the embedded media URLs and follows the most promising one. At
-     *  the TOP level the candidates are raced in parallel, so one dead/slow
-     *  candidate no longer serializes the walk behind its own timeout; deeper
-     *  hops stay sequential so the thread fan-out can't explode. Returns null —
-     *  never throws — on any failure. */
+    /** Detects raw binary video container magic bytes (MP4/MOV ftyp, MKV/WebM EBML, FLV). */
+    private fun looksLikeVideoBytes(head: String): Boolean {
+        if (head.length >= 8 && head.substring(4, 8) == "ftyp") return true
+        if (head.length >= 4 &&
+            head[0] == '\u001A' && head[1] == '\u0045' && head[2] == '\u00DF' && head[3] == '\u00A3'
+        ) return true
+        if (head.length >= 3 && head.startsWith("FLV")) return true
+        return false
+    }
+
     private fun follow(
         url: String,
         headers: Map<String, String>,
@@ -347,27 +327,16 @@ object StreamProbe {
         deadline: Long,
     ): Resolved? {
         if (depth > MAX_DEPTH) return null
-        // Deadline (not a coroutine timeout): the socket reads below are
-        // blocking, so the walk self-limits by checking the clock before each
-        // hop instead of relying on cancellation.
         if (System.currentTimeMillis() > deadline) return null
         val response = get(url, headers) ?: return null
         response.use { r ->
+            val finalUrl = r.request.url.toString().ifBlank { url }
             if (!r.isSuccessful) {
-                com.hikari.app.data.Logs.log("Probe", "hop ${r.code} host=${runCatching { java.net.URI(url).host ?: "-" }.getOrDefault("-")}")
-                // A Cloudflare answer (403/503 from CF, or a block page) is not
-                // a dead URL — it needs the user's own verification. Record the
-                // host so every later attempt on it (probe, WebView resolver,
-                // source search) is skipped instead of waiting out a timeout,
-                // and do NOT remember the URL as bad.
+                com.hikari.app.data.Logs.log("Probe", "hop ${r.code} host=${runCatching { java.net.URI(finalUrl).host ?: "-" }.getOrDefault("-")}")
                 if (CloudflareVerifier.isCloudflareChallenge(r)) {
-                    CloudflareVerifier.markBlocked(url)
+                    CloudflareVerifier.markBlocked(finalUrl)
                     return null
                 }
-                // Remember a terminal answer (server error, gone) so the player
-                // can skip this URL instead of paying its own prepare + error
-                // timeout to re-discover the same thing. 401/403 are excluded:
-                // they are usually fixed by walking the header set down.
                 if (r.code >= 500 || r.code == 404 || r.code == 410) {
                     badUrls.add(url)
                     if (badUrls.size > 2000) runCatching { badUrls.clear() }
@@ -375,20 +344,18 @@ object StreamProbe {
                 return null
             }
             val ct = r.headers["Content-Type"]?.lowercase() ?: ""
-            // Fix 4: never buffer a body just to classify it. Playable types
-            // return on headers alone; only wrapper pages pay for a sniff.
+            // Return finalUrl (post-redirect) so ExoPlayer / 1DM+ connects directly
+            // to the signed CDN instead of re-hitting the redirector.
             if (ct.contains("mpegurl") || ct.contains("m3u8")) {
-                return Resolved(url, MimeTypes.APPLICATION_M3U8)
+                return Resolved(finalUrl, MimeTypes.APPLICATION_M3U8)
             }
             if (ct.contains("dash+xml") || ct.contains("mpd")) {
-                return Resolved(url, MimeTypes.APPLICATION_MPD)
+                return Resolved(finalUrl, MimeTypes.APPLICATION_MPD)
             }
             if (ct.startsWith("video/") || ct.startsWith("audio/")) {
-                return Resolved(url, null)
+                return Resolved(finalUrl, null)
             }
             val body = r.body ?: return null
-            // octet-stream is usually a file download (R2 dead-ends in the OOM
-            // log): sniff 8KB for ftyp only, never the full head.
             val sniffLen = if ("octet-stream" in ct) OCTET_SNIFF_BYTES else HEAD_BYTES
             val head: String = try {
                 val buf = ByteArray(sniffLen)
@@ -400,43 +367,34 @@ object StreamProbe {
                     if (n < 0) break
                     read += n
                 }
-                // ISO-8859-1 keeps the raw bytes, so the sniff stays exact.
                 String(buf, 0, read, Charsets.ISO_8859_1)
             } catch (t: Throwable) {
                 return null
             }
             val trimmed = head.trimStart()
-            // A managed Cloudflare challenge is often served as a HTTP 200
-            // carrying the interstitial HTML — nothing on it is playable, and
-            // the host now needs the user's own verification. Record it and
-            // stop the walk here rather than mining the page for URLs.
             if (CloudflareVerifier.isCloudflareChallenge(r, head.lowercase())) {
-                CloudflareVerifier.markBlocked(url)
+                CloudflareVerifier.markBlocked(finalUrl)
                 return null
             }
             if (trimmed.startsWith("#EXTM3U") || ct.contains("mpegurl") || ct.contains("m3u8")) {
-                return Resolved(url, MimeTypes.APPLICATION_M3U8)
+                return Resolved(finalUrl, MimeTypes.APPLICATION_M3U8)
             }
             if ((trimmed.startsWith("<?xml") && head.contains("<MPD")) || ct.contains("dash+xml")) {
-                return Resolved(url, MimeTypes.APPLICATION_MPD)
+                return Resolved(finalUrl, MimeTypes.APPLICATION_MPD)
             }
-            if (ct.startsWith("video/") || ct.startsWith("audio/") ||
-                trimmed.startsWith("ftyp") || trimmed.startsWith("\u0000\u0000\u0000\u0018ftyp")
-            ) {
-                return Resolved(url, null)
+            if (ct.startsWith("video/") || ct.startsWith("audio/") || looksLikeVideoBytes(head)) {
+                return Resolved(finalUrl, null)
             }
-            val candidates = candidates(head, url)
+            val candidates = candidates(head, finalUrl)
             if (candidates.isEmpty()) {
                 com.hikari.app.data.Logs.log(
                     "Probe",
-                    "dead-end host=${runCatching { java.net.URI(url).host ?: "-" }.getOrDefault("-")} " +
+                    "dead-end host=${runCatching { java.net.URI(finalUrl).host ?: "-" }.getOrDefault("-")} " +
                         "ct=${r.headers["Content-Type"] ?: "-"}",
                 )
                 return null
             }
             if (depth == 0 && candidates.size > 1) {
-                // Fix 3: at most a 2-way race. 4-way x 4-6 concurrent probes
-                // was 16-24 threads per warm before deeper hops.
                 val pool = Executors.newFixedThreadPool(minOf(candidates.size, FOLLOW_TOP_FANOUT)) { runnable ->
                     Thread(runnable, "hikari-probe").apply { isDaemon = true }
                 }
@@ -463,25 +421,32 @@ object StreamProbe {
     }
 
     /** Fetches [url] for probing. Sends a Range header so hosts stream just the
-     *  opening bytes instead of holding the connection for the whole file, and
-     *  closes the body right after reading the head. Returns null — never
-     *  throws — on any failure. */
+     *  opening bytes; if a strict CDN rejects Range (416/403/405), retries once
+     *  without Range. Returns null — never throws — on any failure. */
     private fun get(url: String, headers: Map<String, String>): Response? {
-        val b = okhttp3.Request.Builder().url(url)
-            .header("User-Agent", Http.UA)
-            .header("Range", RANGE_BYTES)
-        headers.forEach { (k, v) -> if (!k.equals("Range", ignoreCase = true)) b.header(k, v) }
-        val call = client.newCall(b.build())
-        activeCalls[call] = true
-        callsByUrl.computeIfAbsent(url) { ConcurrentHashMap.newKeySet() }.add(call)
-        return try {
-            call.execute()
-        } catch (t: Throwable) {
-            null
-        } finally {
-            activeCalls.remove(call)
-            runCatching { callsByUrl[url]?.remove(call) }
+        fun exec(withRange: Boolean): Response? {
+            val b = okhttp3.Request.Builder().url(url)
+                .header("User-Agent", Http.UA)
+            if (withRange) b.header("Range", RANGE_BYTES)
+            headers.forEach { (k, v) -> if (!k.equals("Range", ignoreCase = true)) b.header(k, v) }
+            val call = client.newCall(b.build())
+            activeCalls[call] = true
+            callsByUrl.computeIfAbsent(url) { ConcurrentHashMap.newKeySet() }.add(call)
+            return try {
+                call.execute()
+            } catch (t: Throwable) {
+                null
+            } finally {
+                activeCalls.remove(call)
+                runCatching { callsByUrl[url]?.remove(call) }
+            }
         }
+        val first = exec(withRange = true) ?: return null
+        if (first.code == 416 || first.code == 405 || first.code == 403) {
+            first.close()
+            return exec(withRange = false)
+        }
+        return first
     }
 
     /** Finds the media-looking URLs inside a wrapper page's head and ranks them

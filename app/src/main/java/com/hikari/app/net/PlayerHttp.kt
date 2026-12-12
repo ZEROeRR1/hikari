@@ -1,6 +1,7 @@
 package com.hikari.app.net
 
 import okhttp3.ConnectionPool
+import okhttp3.ConnectionSpec
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.Dispatcher
@@ -13,31 +14,65 @@ import okio.source
 
 object PlayerHttp {
 
+    private const val MAX_COOKIE_HOSTS = 200
+
     val cookieJar: CookieJar = object : CookieJar {
         private val store = ConcurrentHashMap<String, List<Cookie>>()
 
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
             if (cookies.isEmpty()) return
+            val now = System.currentTimeMillis()
             val host = url.topPrivateDomain() ?: url.host
-            val existing = store[host].orEmpty().associateBy { it.name }.toMutableMap()
-            for (cookie in cookies) existing[cookie.name] = cookie
-            store[host] = existing.values.toList()
+            val existing = store[host].orEmpty()
+                .filter { it.expiresAt > now }
+                .associateBy { it.name }
+                .toMutableMap()
+            for (cookie in cookies) {
+                if (cookie.expiresAt > now) existing[cookie.name] = cookie
+                else existing.remove(cookie.name)
+            }
+            if (existing.isEmpty()) {
+                store.remove(host)
+            } else {
+                store[host] = existing.values.toList()
+                if (store.size > MAX_COOKIE_HOSTS) {
+                    val dropKey = store.keys.firstOrNull { it != host }
+                    if (dropKey != null) store.remove(dropKey)
+                }
+            }
         }
 
         override fun loadForRequest(url: HttpUrl): List<Cookie> {
+            val now = System.currentTimeMillis()
             val host = url.topPrivateDomain() ?: url.host
             val all = store[host].orEmpty() + store[url.host].orEmpty()
-            return all.filter { it.matches(url) }.distinctBy { it.name }
+            return all.filter { it.expiresAt > now && it.matches(url) }.distinctBy { it.name }
         }
     }
+
+    private val tlsSpecs = listOf(
+        ConnectionSpec.MODERN_TLS,
+        ConnectionSpec.COMPATIBLE_TLS,
+        ConnectionSpec.CLEARTEXT,
+    )
 
     val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .cookieJar(cookieJar)
+            .connectionSpecs(tlsSpecs)
             // Clone-site host moves (see CloneHosts): a clone's pages hand
             // the player old-host media URLs — fetch them from the new host.
             // Bodies are never touched here (media bytes).
             .addInterceptor(com.hikari.app.data.CloneHosts.requestInterceptor())
+            // Ensure standard browser-like Accept header when missing so strict
+            // video CDNs don't reject bare OkHttp requests.
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val next = if (req.header("Accept") == null) {
+                    req.newBuilder().header("Accept", "*/*").build()
+                } else req
+                chain.proceed(next)
+            }
             // Playback must use the same Cloudflare/session-aware path as
             // extraction. Some hosts return a playable URL only after the
             // extractor has established clearance cookies; a separate plain
