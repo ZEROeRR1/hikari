@@ -2380,12 +2380,6 @@ fun DetailScreen(
             return@openStreamsCall
         }
         scopeAskArmed = false
-        val alreadyInHistory = !wantsDownload && historyForTitle.any { h ->
-            if (ep == null) h.episodeId.isBlank() && h.episodeNumber <= 0
-            else (h.episodeId.isNotBlank() && h.episodeId == ep.id) ||
-                (h.seasonNumber == ep.season && h.episodeNumber == ep.number)
-        }
-        val isHistoryResume = (openingFromHistory || alreadyInHistory) && !wantsDownload
         openingFromHistory = false
         val narrowTo = pendingNarrowTo
         pendingNarrowTo = null
@@ -2443,88 +2437,6 @@ fun DetailScreen(
         // player's are deliberately identical, so it reads as the same page
         // loading two or three times), every time, for every title.
         val launched = java.util.concurrent.atomic.AtomicBoolean(false)
-        // History direct-resume: when opened from Watch History, look up the exact
-        // server the user previously watched on and start playback on it immediately
-        // without sweeping all extensions first. Falls back to normal search only if
-        // the saved link expired/failed or if the user refreshes servers.
-        if (isHistoryResume && !wantsDownload && narrowTo == null) {
-            vm.liveSearchJob = app.appScope.launch {
-                val warmType = (vm.meta.value ?: m)?.type?.name ?: type.name
-                val epSuffix = "|${mediaId}|${ep?.id.orEmpty()}"
-                val warmKey = "${livePid}|$warmType$epSuffix"
-                val allSaved = runCatching { app.store.lastSourcesFlow().first() }.getOrDefault(emptyMap())
-                val last = allSaved[warmKey]
-                    ?: allSaved.entries.firstOrNull { it.key.endsWith(epSuffix) }?.value
-                val warmUrl = last?.url.orEmpty()
-                val usable = warmUrl.isNotBlank() &&
-                    !warmUrl.startsWith("javascript:", true) &&
-                    !com.hikari.app.net.StreamProbe.knownBad(warmUrl) &&
-                    !com.hikari.app.data.ContentRepository.signedExpired(warmUrl)
-                if (usable && last != null) {
-                    val directSrc = StreamSource(
-                        name = last.name.ifBlank { "Previous server" },
-                        url = warmUrl,
-                        providerId = livePid,
-                        providerName = providers.firstOrNull { it.config.id == livePid }?.config?.name.orEmpty(),
-                    )
-                    val directList = listOf(directSrc)
-                    var startedDirect = false
-                    onUi {
-                        openingFromHistory = true
-                        startedDirect = launchPlayer(directList, ep, sid, startPos, false)
-                        openingFromHistory = false
-                        if (startedDirect) {
-                            launched.set(true)
-                            streams = directList
-                            loadingStreams = false
-                            showSheet = false
-                        }
-                    }
-                    if (startedDirect) {
-                        StreamsLive.append(sid, directList)
-                        StreamsLive.setStatus(sid, "Resuming on ${directSrc.name}…")
-                        StreamsLive.markDone(sid)
-                        // Keep a fallback listener: if the remembered URL fails during playback
-                        // and the player requests a refresh, run the full server search on demand.
-                        var prevRefresh = StreamsLive.refreshFlow(sid).value
-                        StreamsLive.refreshFlow(sid).collect { n ->
-                            if (n == prevRefresh) return@collect
-                            prevRefresh = n
-                            StreamsLive.setStatus(sid, "Re-extracting expired links…")
-                            val fresh = vm.getStreams(ep, force = true)
-                            val freshPlayable = fresh.filter { s ->
-                                s.ytId == null && !s.externalUrl && (s.url.isNotBlank() || s.isTorrent)
-                            }
-                            if (freshPlayable.isNotEmpty()) {
-                                onUi { streams = fresh }
-                                StreamsLive.append(sid, freshPlayable)
-                            }
-                        }
-                        return@launch
-                    }
-                }
-                // Fallback if no valid cached server URL exists (or link expired):
-                // launch player and run standard search (which still ranks last.name first).
-                onUi {
-                    if (!launched.get() && launchPlayer(emptyList<StreamSource>(), ep, sid, startPos, false)) {
-                        launched.set(true)
-                    }
-                }
-                val fallbackStreams = vm.getStreams(ep)
-                val fallbackPlayable = fallbackStreams.filter { s ->
-                    s.ytId == null && !s.externalUrl && (s.url.isNotBlank() || s.isTorrent)
-                }
-                onUi {
-                    loadingStreams = false
-                    streams = fallbackStreams
-                }
-                if (fallbackPlayable.isNotEmpty()) {
-                    StreamsLive.append(sid, fallbackPlayable)
-                }
-                StreamsLive.markDone(sid)
-            }
-            return@openStreamsCall
-        }
         if (launchPlayer(emptyList<StreamSource>(), ep, sid, startPos, wantsDownload)) {
             launched.set(true)
         }
@@ -2532,8 +2444,11 @@ fun DetailScreen(
             if (narrowTo != null) return@launch
             runCatching {
                 val warmType = (vm.meta.value ?: m)?.type?.name ?: type.name
-                val warmKey = "${livePid}|$warmType|${mediaId}|${ep?.id.orEmpty()}"
-                val last = app.store.lastSource(warmKey)
+                val epSuffix = "|${mediaId}|${ep?.id.orEmpty()}"
+                val warmKey = "${livePid}|$warmType$epSuffix"
+                val allSaved = runCatching { app.store.lastSourcesFlow().first() }.getOrDefault(emptyMap())
+                val last = allSaved[warmKey]
+                    ?: allSaved.entries.firstOrNull { it.key.endsWith(epSuffix) }?.value
                 val warmUrl = last?.url.orEmpty()
                 if (warmUrl.isNotBlank() && !warmUrl.startsWith("javascript:", true) &&
                     !com.hikari.app.net.StreamProbe.knownBad(warmUrl) &&
@@ -2625,8 +2540,11 @@ fun DetailScreen(
                     onUi { selectedEp = epForSearch }
                     StreamsLive.setEpisode(sid, epForSearch)
                 }
-                val historyKey = "${livePid}|${(vm.meta.value ?: m)?.type?.name ?: type.name}|$mediaId|${epForSearch?.id.orEmpty()}"
-                val last = runCatching { app.store.lastSource(historyKey) }.getOrNull()
+                val epSuffix = "|$mediaId|${epForSearch?.id.orEmpty()}"
+                val historyKey = "${livePid}|${(vm.meta.value ?: m)?.type?.name ?: type.name}$epSuffix"
+                val allSavedForOrder = runCatching { app.store.lastSourcesFlow().first() }.getOrDefault(emptyMap())
+                val last = allSavedForOrder[historyKey]
+                    ?: allSavedForOrder.entries.firstOrNull { it.key.endsWith(epSuffix) }?.value
                 val prefUrl = last?.url.orEmpty()
                 val prefName = last?.name.orEmpty()
                 val preferredIndex = { list: List<StreamSource> ->
@@ -2658,13 +2576,13 @@ fun DetailScreen(
                     val pref = preferredIndex(list)
                     val placed = HashSet<Int>()
                     val out = ArrayList<StreamSource>(list.size)
+                    // Put the last working server at the very top, followed by origin and all other servers.
+                    if (pref >= 0 && placed.add(pref)) out += list[pref]
                     list.forEachIndexed { i, s ->
-                        if (s.providerId == originPid) {
+                        if (s.providerId == originPid && placed.add(i)) {
                             out += s
-                            placed += i
                         }
                     }
-                    if (pref >= 0 && placed.add(pref)) out += list[pref]
                     list.forEachIndexed { i, s -> if (placed.add(i)) out += s }
                     out
                 }
