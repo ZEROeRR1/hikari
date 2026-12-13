@@ -243,14 +243,9 @@ class WebViewActivity : ComponentActivity() {
         webView.scaleX = 1f
         webView.scaleY = 1f
 
-        val isPortrait = resources.configuration.orientation ==
-            android.content.res.Configuration.ORIENTATION_PORTRAIT
-        if (desktopSiteMode && isPortrait) {
-            val widthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
-            val scalePct = ((widthDp / 980f) * 100f).toInt().coerceIn(25, 100)
-            webView.setInitialScale(scalePct)
-        } else {
-            webView.setInitialScale(0)
+        webView.setInitialScale(0)
+        if (desktopSiteMode) {
+            runCatching { webView.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }
         }
     }
 
@@ -475,11 +470,11 @@ class WebViewActivity : ComponentActivity() {
         window.requestFeature(Window.FEATURE_NO_TITLE)
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            // True fullscreen: no status bar, no nav bar (swipe to reveal).
-            hide(WindowInsetsCompat.Type.systemBars())
-            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        }
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.BLACK
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.BLACK
+        showSystemBars()
 
         val startUrl = intent.getStringExtra("url") ?: "https://www.google.com"
         this.startUrl = startUrl
@@ -542,11 +537,18 @@ class WebViewActivity : ComponentActivity() {
 
         val togglePill = TextView(this).apply {
             text = I18n.t("\u22EF")
-            textSize = 18f
+            textSize = 20f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            setBackgroundColor(0x661A1A1A.toInt())
-            setPadding(dp(8), dp(2), dp(8), dp(2))
+            minWidth = dp(44)
+            minHeight = dp(40)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xB31A1A1A.toInt())
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), 0x44FFFFFF)
+            }
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            elevation = dp(4).toFloat()
             isClickable = true
             setOnClickListener { showMenu(it) }
         }
@@ -559,7 +561,10 @@ class WebViewActivity : ComponentActivity() {
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     Gravity.TOP or Gravity.END
-                ).apply { topMargin = dp(2) }
+                ).apply {
+                    topMargin = dp(8)
+                    rightMargin = dp(10)
+                }
             )
             addView(
                 videoChip,
@@ -577,7 +582,19 @@ class WebViewActivity : ComponentActivity() {
             addView(progressBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4)))
             addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(rootView) { v, insets ->
+            if (customView != null) {
+                v.setPadding(0, 0, 0, 0)
+            } else {
+                val bars = insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+                )
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            }
+            insets
+        }
         setContentView(rootView)
+        androidx.core.view.ViewCompat.requestApplyInsets(rootView)
         contentFrame = (rootView.getChildAt(1) as? FrameLayout)?.apply {
             addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
                 if ((r - l) != (or - ol) || (b - t) != (ob - ot)) {
@@ -892,6 +909,9 @@ class WebViewActivity : ComponentActivity() {
                 detectedEpisode = 0
                 updateEpisodeFromUrl(url)
                 autoLaunched = false
+                if (desktopSiteMode) {
+                    runCatching { view?.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }
+                }
                 if (!autoCloseWhenCloudflarePassed) {
                     runCatching { view?.evaluateJavascript(STREAM_HOOK_JS, null) }
                 }
@@ -921,6 +941,9 @@ class WebViewActivity : ComponentActivity() {
                     for (js in UserscriptManager.scriptsFor(url, atStart = false)) {
                         runCatching { view?.evaluateJavascript(js, null) }
                     }
+                }
+                if (desktopSiteMode) {
+                    view?.evaluateJavascript(DESKTOP_VIEWPORT_JS, null)
                 }
                 view?.evaluateJavascript(AD_CLEAN_JS, null)
                 view?.evaluateJavascript(PROMO_CLEAN_JS, null)
@@ -1132,6 +1155,7 @@ class WebViewActivity : ComponentActivity() {
                     )
                 }
                 hideSystemBars()
+                androidx.core.view.ViewCompat.requestApplyInsets(rootView)
             }
 
             override fun onHideCustomView() {
@@ -1170,6 +1194,8 @@ class WebViewActivity : ComponentActivity() {
         customView = null
         customViewCallback?.let { runCatching { it.onCustomViewHidden() } }
         customViewCallback = null
+        showSystemBars()
+        androidx.core.view.ViewCompat.requestApplyInsets(rootView)
     }
 
     // The ⋯ pill opens this tiny menu — the app draws NO header bar, so the
@@ -1664,6 +1690,14 @@ class WebViewActivity : ComponentActivity() {
         verifyHandler.postDelayed(r, 1200)
     }
 
+    private fun showSystemBars() {
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            show(WindowInsetsCompat.Type.systemBars())
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+    }
+
     private fun hideSystemBars() {
         WindowInsetsControllerCompat(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.systemBars())
@@ -1671,11 +1705,9 @@ class WebViewActivity : ComponentActivity() {
         }
     }
 
-    /** Immersive fullscreen is not sticky — re-hide the bars whenever this
-     *  activity is resumed or regains focus (see PlayerActivity.hideSystemUi). */
     override fun onResume() {
         super.onResume()
-        hideSystemBars()
+        if (customView != null) hideSystemBars() else showSystemBars()
         // Pair with onPause's media stop: a WebView left paused never runs its
         // scripts again, which would freeze the page for the rest of the session.
         runCatching { webView.onResume() }
@@ -1684,7 +1716,9 @@ class WebViewActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemBars()
+        if (hasFocus) {
+            if (customView != null) hideSystemBars() else showSystemBars()
+        }
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
@@ -2144,6 +2178,56 @@ class WebViewActivity : ComponentActivity() {
         /** Hides ad containers. HIDING (not removing) keeps page scripts that
          *  query these elements working, and videos are never touched — the
          *  site's own player stays intact. */
+        private val DESKTOP_VIEWPORT_JS = """
+            (function(){
+              var W=980;
+              function desired(){
+                var sw=(window.screen&&window.screen.width)?window.screen.width:360;
+                var sh=(window.screen&&window.screen.height)?window.screen.height:800;
+                if(sh>=sw){
+                  var sc=Math.max(0.25,Math.min(1,sw/W)).toFixed(3);
+                  return 'width='+W+', initial-scale='+sc+', minimum-scale=0.25, maximum-scale=3.0, user-scalable=yes';
+                }
+                return 'width='+W+', user-scalable=yes';
+              }
+              function applyVp(){
+                try{
+                  var head=document.head||document.documentElement;
+                  if(!head)return;
+                  var target=desired();
+                  var metas=document.querySelectorAll('meta[name="viewport"]');
+                  var matched=false;
+                  for(var i=0;i<metas.length;i++){
+                    if(metas[i].getAttribute('content')===target&&!matched){
+                      matched=true;
+                    }else{
+                      metas[i].parentNode&&metas[i].parentNode.removeChild(metas[i]);
+                    }
+                  }
+                  if(!matched){
+                    var m=document.createElement('meta');
+                    m.name='viewport';
+                    m.setAttribute('content',target);
+                    head.appendChild(m);
+                  }
+                  if(!document.getElementById('hikari-desktop-vp')){
+                    var st=document.createElement('style');
+                    st.id='hikari-desktop-vp';
+                    st.textContent='html,body{min-width:'+W+'px!important;width:100%!important;}';
+                    head.appendChild(st);
+                  }
+                }catch(e){}
+              }
+              applyVp();
+              if(!window.__hikariVpObs){
+                window.__hikariVpObs=true;
+                try{
+                  new MutationObserver(applyVp).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['content']});
+                }catch(e){}
+              }
+            })();
+        """.trimIndent()
+
         private val AD_CLEAN_JS = """
             (function(){
               var SEL=[
