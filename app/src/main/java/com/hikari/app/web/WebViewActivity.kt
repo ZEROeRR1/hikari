@@ -2508,7 +2508,9 @@ class WebViewActivity : ComponentActivity() {
               }catch(e){}
               return JSON.stringify(out);
             })();
-        """.trimIndent()\n\n        private val VIDEO_PLAYING_JS = """
+        """.trimIndent()
+
+        private val VIDEO_PLAYING_JS = """
             (function(){
               try{
                 var vs=document.querySelectorAll('video');
