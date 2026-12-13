@@ -204,6 +204,23 @@ import com.hikari.app.tv.tvTextFieldKeys
  */
 data class ProviderTest(val testing: Boolean, val text: String, val ok: Boolean)
 
+enum class LocalExtensionKind(val label: String) {
+    NUVIO("Nuvio provider"),
+    CS3("CloudStream plugin"),
+    HIKARI("Hikari extension"),
+    SKYSTREAM("SkyStream extension"),
+    ANIYOMI("Aniyomi / Manga extension"),
+    UNIVERSAL("Universal scraper"),
+    IPTV("IPTV playlist"),
+}
+
+data class LocalExtensionPreview(
+    val uri: Uri,
+    val fileName: String,
+    val kind: LocalExtensionKind,
+    val detail: String,
+)
+
 class ExtensionsViewModel(app: Application) : AndroidViewModel(app) {
     private val store = (app as HikariApp).store
     private val manager = (app as HikariApp).providers
@@ -979,6 +996,114 @@ class ExtensionsViewModel(app: Application) : AndroidViewModel(app) {
             val stillUsed = store.providers().any { it.url == target.url } || sharedElsewhere(target.url)
             if (!stillUsed) {
                 withContext(Dispatchers.IO) { runCatching { File(target.url).delete() } }
+            }
+        }
+    }
+
+    suspend fun inspectLocalExtension(uri: Uri): Result<LocalExtensionPreview> = withContext(Dispatchers.IO) {
+        val ctx = getApplication<Application>()
+        val bytes = runCatching {
+            ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        }.getOrNull() ?: return@withContext Result.failure(Exception("Could not read the selected file"))
+        if (bytes.isEmpty()) return@withContext Result.failure(Exception("The selected file is empty"))
+        if (bytes.size > 25 * 1024 * 1024) {
+            return@withContext Result.failure(Exception("File too large (max 25MB)"))
+        }
+        val rawName = (queryDisplayName(uri) ?: uri.lastPathSegment?.substringAfterLast('/'))
+            ?.trim().orEmpty().ifBlank { "extension" }
+        val lower = rawName.lowercase()
+        val isZip = bytes.size >= 4 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte()
+        val headText = if (!isZip) runCatching {
+            String(bytes, 0, minOf(bytes.size, 65_536), Charsets.UTF_8)
+        }.getOrNull().orEmpty() else ""
+        val trimmed = headText.trimStart()
+
+        val detected: Pair<LocalExtensionKind, String> = when {
+            lower.endsWith(".cs3") -> LocalExtensionKind.CS3 to "CloudStream (.cs3) plugin"
+            lower.endsWith(".hiki") -> LocalExtensionKind.HIKARI to "Hikari (.hiki) extension"
+            lower.endsWith(".sky") -> LocalExtensionKind.SKYSTREAM to "SkyStream (.sky) extension"
+            lower.endsWith(".apk") || lower.endsWith(".ext") ->
+                LocalExtensionKind.ANIYOMI to "Aniyomi / Manga (.apk) extension"
+            lower.endsWith(".m3u") || lower.endsWith(".m3u8") || trimmed.startsWith("#EXTM3U", ignoreCase = true) ->
+                LocalExtensionKind.IPTV to "IPTV M3U playlist"
+            lower.endsWith(".js") ||
+                headText.contains("getStreams") ||
+                headText.contains("module.exports") ->
+                LocalExtensionKind.NUVIO to "Nuvio JavaScript provider (.js)"
+            lower.endsWith(".json") || trimmed.startsWith("{") -> {
+                val obj = runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull()
+                if (obj != null && obj.optString("name").isNotBlank() && obj.optString("baseUrl").isNotBlank()) {
+                    LocalExtensionKind.UNIVERSAL to "Universal scraper (${obj.optString("name")})"
+                } else {
+                    return@withContext Result.failure(
+                        Exception(
+                            "Unrecognized JSON file. Supported local files: .js (Nuvio), .cs3 (CloudStream), " +
+                                ".hiki (Hikari), .sky (SkyStream), .apk/.ext (Aniyomi/Manga), .m3u/.m3u8 (IPTV), " +
+                                "or Universal Scraper .json (name + baseUrl)."
+                        )
+                    )
+                }
+            }
+            else -> return@withContext Result.failure(
+                Exception(
+                    "Could not identify "$rawName". Supported local files: .js (Nuvio), .cs3 (CloudStream), " +
+                        ".hiki (Hikari), .sky (SkyStream), .apk/.ext (Aniyomi/Manga), .m3u/.m3u8 (IPTV), " +
+                        "or Universal Scraper .json."
+                )
+            )
+        }
+        Result.success(LocalExtensionPreview(uri, rawName, detected.first, detected.second))
+    }
+
+    suspend fun installLocalExtension(preview: LocalExtensionPreview): Result<String> = withContext(Dispatchers.IO) {
+        val ctx = getApplication<Application>()
+        val bytes = runCatching {
+            ctx.contentResolver.openInputStream(preview.uri)?.use { it.readBytes() }
+        }.getOrNull() ?: return@withContext Result.failure(Exception("Could not read ${preview.fileName}"))
+        val baseName = preview.fileName.substringBeforeLast('.').ifBlank { "extension" }
+        when (preview.kind) {
+            LocalExtensionKind.NUVIO -> {
+                val fileName = if (preview.fileName.endsWith(".js", ignoreCase = true)) preview.fileName else "$baseName.js"
+                com.hikari.app.nuvio.NuvioPluginManager.installScraper(
+                    ctx,
+                    bytes,
+                    fileName,
+                ).also { requestRefresh() }.map { n ->
+                    "Added to Nuvio: $baseName ($n provider${if (n == 1) "" else "s"})"
+                }
+            }
+            LocalExtensionKind.CS3 -> {
+                installCs3Bytes(bytes, preview.fileName).map { n ->
+                    "Added to CloudStream: $baseName ($n provider${if (n == 1) "" else "s"})"
+                }
+            }
+            LocalExtensionKind.HIKARI -> {
+                installHikiBytes(bytes, preview.fileName).map { n ->
+                    "Added to Hikari: $baseName ($n provider${if (n == 1) "" else "s"})"
+                }
+            }
+            LocalExtensionKind.SKYSTREAM -> {
+                com.hikari.app.skystream.SkyStreamPluginManager.install(ctx, bytes)
+                    .also { requestRefresh() }
+                    .map { n -> "Added to SkyStream: $baseName ($n extension${if (n == 1) "" else "s"})" }
+            }
+            LocalExtensionKind.ANIYOMI -> {
+                installExtension(bytes).also { requestRefresh() }.map { n ->
+                    "Added to Aniyomi / Manga: $baseName ($n extension${if (n == 1) "" else "s"})"
+                }
+            }
+            LocalExtensionKind.UNIVERSAL -> {
+                val json = String(bytes, Charsets.UTF_8)
+                addUniversal(json).map { name -> "Added to Universal Scrapers: $name" }
+            }
+            LocalExtensionKind.IPTV -> {
+                val safe = preview.fileName.replace(Regex("""[^A-Za-z0-9._ -]"""), "_").takeLast(80)
+                val dir = File(ctx.filesDir, "iptv").apply { mkdirs() }
+                val file = File(dir, safe)
+                file.writeBytes(bytes)
+                addIptvPlaylist("", file.absolutePath, baseName).map { n ->
+                    "Added to IPTV: $baseName ($n channel${if (n == 1) "" else "s"})"
+                }
             }
         }
     }
@@ -3687,6 +3812,7 @@ fun ExtensionsScreen(nav: NavHostController? = null) {
     var iptvLocalPath by remember { mutableStateOf("") }
     var iptvInfoId by remember { mutableStateOf<String?>(null) }
     var showScraper by remember { mutableStateOf(false) }
+    var localExtPreview by remember { mutableStateOf<LocalExtensionPreview?>(null) }
     var showCs3Url by remember { mutableStateOf(false) }
     var showRepoDialog by remember { mutableStateOf(false) }
     var repoDialogKind by remember { mutableStateOf(RepoKind.CS3) }
@@ -3872,6 +3998,16 @@ fun ExtensionsScreen(nav: NavHostController? = null) {
 
     LaunchedEffect(pluginsByRepo, installed, providers) {
         vm.requestUpdateCheck()
+    }
+
+    val localExtPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            vm.runTask(
+                "Identifying extension file…",
+                { vm.inspectLocalExtension(uri) },
+                onSuccess = { preview -> localExtPreview = preview },
+            )
+        }
     }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -4249,6 +4385,10 @@ fun ExtensionsScreen(nav: NavHostController? = null) {
             onOpenAllRepos = { allReposOpen = true; vm.clearStatus() },
             onOpenInstalled = { installedOpen = true; vm.clearStatus() },
             onAddScraper = { vm.clearStatus(); showScraper = true },
+            onImportLocalExtension = {
+                vm.clearStatus()
+                localExtPicker.launch(arrayOf("*/*"))
+            },
             onAddCs3Url = { vm.clearStatus(); showCs3Url = true },
             onAddHikiUrl = { vm.clearStatus(); showHikiUrl = true },
             onPickHikiFile = {
@@ -4798,6 +4938,50 @@ fun ExtensionsScreen(nav: NavHostController? = null) {
         }
     }
 
+    localExtPreview?.let { preview ->
+        AlertDialog(
+            onDismissRequest = { localExtPreview = null },
+            title = { Text(tr("Import local extension")) },
+            text = {
+                Column {
+                    Text(
+                        preview.fileName,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        tr("Detected section: ") + preview.kind.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        preview.detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val target = preview
+                        localExtPreview = null
+                        vm.runTask(
+                            "Saving ${target.fileName}…",
+                            { vm.installLocalExtension(target) },
+                            onSuccess = { msg -> vm.setSuccess(msg) },
+                        )
+                    }
+                ) { Text(tr("Save")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { localExtPreview = null }) { Text(tr("Cancel")) }
+            }
+        )
+    }
+
     if (showScraper) {
         AlertDialog(
             onDismissRequest = { showScraper = false },
@@ -5298,6 +5482,7 @@ private fun RepoBrowserView(
     onOpenAllRepos: () -> Unit,
     onOpenInstalled: () -> Unit,
     onAddScraper: () -> Unit,
+    onImportLocalExtension: () -> Unit = {},
     onAddCs3Url: () -> Unit,
     onPickCs3File: () -> Unit,
     onAddHikiUrl: () -> Unit,
@@ -5749,7 +5934,10 @@ private fun RepoBrowserView(
                         srcCard(Icons.Filled.Language, sourceLangTitle, sourceLangSubtitle, { showSourceLang = true })
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        srcCard(Icons.Filled.FolderOpen, tr("Import local extension"), tr("Auto-detect .js, .cs3, .hiki, .sky, .apk, .json, .m3u"), onImportLocalExtension)
                         srcCard(Icons.Filled.Build, tr("Add universal scraper"), tr("JSON config · scriptable scraper"), onAddScraper)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         srcCard(Icons.Filled.Public, tr("Add website"), tr("Opens in the ad-free web view"), onAddSite)
                     }
                 }
@@ -5863,6 +6051,13 @@ private fun RepoBrowserView(
                         title = tr("IPTV playlists"),
                         subtitle = tr("M3U / M3U8 links and files · live channels"),
                         onClick = { onOpenFolder(SourceFolder.IPTV) }
+                    )
+                    SourceDivider()
+                    SourceActionRow(
+                        icon = Icons.Filled.FolderOpen,
+                        title = tr("Import local extension"),
+                        subtitle = tr("Auto-detect .js, .cs3, .hiki, .sky, .apk, .json, .m3u"),
+                        onClick = onImportLocalExtension
                     )
                     SourceDivider()
                     SourceActionRow(
