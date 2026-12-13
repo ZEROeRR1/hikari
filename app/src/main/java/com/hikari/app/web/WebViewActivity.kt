@@ -224,42 +224,33 @@ class WebViewActivity : ComponentActivity() {
         webView.settings.useWideViewPort = true
         webView.settings.loadWithOverviewMode = true
         webView.settings.textZoom = 100
-        webView.setInitialScale(0)
-        val frame = contentFrame ?: return
-        val w = frame.width
-        val h = frame.height
-        if (w <= 0 || h <= 0) return
-        val isPortrait = h > w
-        val targetWidthPx = (980f * resources.displayMetrics.density).toInt()
+        // Keep WebView at native MATCH_PARENT bounds (scale 1:1) so Chromium paints
+        // 100% of the screen height all the way to the bottom when scrolling.
         val lp = (webView.layoutParams as? FrameLayout.LayoutParams)
             ?: FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
-        if (desktopSiteMode && isPortrait && w < targetWidthPx) {
-            val scale = w.toFloat() / targetWidthPx.toFloat()
-            val targetHeightPx = (h.toFloat() / scale).toInt().coerceAtLeast(h)
-            if (lp.width != targetWidthPx || lp.height != targetHeightPx) {
-                lp.width = targetWidthPx
-                lp.height = targetHeightPx
-                webView.layoutParams = lp
-            }
-            webView.pivotX = 0f
-            webView.pivotY = 0f
-            webView.scaleX = scale
-            webView.scaleY = scale
+        if (lp.width != ViewGroup.LayoutParams.MATCH_PARENT ||
+            lp.height != ViewGroup.LayoutParams.MATCH_PARENT
+        ) {
+            lp.width = ViewGroup.LayoutParams.MATCH_PARENT
+            lp.height = ViewGroup.LayoutParams.MATCH_PARENT
+            webView.layoutParams = lp
+        }
+        webView.pivotX = 0f
+        webView.pivotY = 0f
+        webView.scaleX = 1f
+        webView.scaleY = 1f
+
+        val isPortrait = resources.configuration.orientation ==
+            android.content.res.Configuration.ORIENTATION_PORTRAIT
+        if (desktopSiteMode && isPortrait) {
+            val widthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
+            val scalePct = ((widthDp / 980f) * 100f).toInt().coerceIn(25, 100)
+            webView.setInitialScale(scalePct)
         } else {
-            if (lp.width != ViewGroup.LayoutParams.MATCH_PARENT ||
-                lp.height != ViewGroup.LayoutParams.MATCH_PARENT
-            ) {
-                lp.width = ViewGroup.LayoutParams.MATCH_PARENT
-                lp.height = ViewGroup.LayoutParams.MATCH_PARENT
-                webView.layoutParams = lp
-            }
-            webView.pivotX = 0f
-            webView.pivotY = 0f
-            webView.scaleX = 1f
-            webView.scaleY = 1f
+            webView.setInitialScale(0)
         }
     }
 
