@@ -66,6 +66,10 @@ class WebViewActivity : ComponentActivity() {
     private var cursorX = 0f
     private var cursorY = 0f
     private val detectedVideos = LinkedHashSet<String>()
+    private val detectedHeaders = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
+    private val detectedIsM3u8 = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val detectedIsMpd = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val probedUrls = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private var pageUrl: String? = null
     private var pageTitle: String = ""
     private var startUrl: String = ""
@@ -739,8 +743,8 @@ class WebViewActivity : ComponentActivity() {
                         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                     }
                 }
-                if (VIDEO_URL_RE.containsMatchIn(u)) {
-                    maybeAddVideo(u)
+                if (VIDEO_URL_RE.containsMatchIn(u) || looksLikeCandidateStream(request, u)) {
+                    maybeAddVideo(u, request.requestHeaders)
                 }
                 if (!verifyAllowRedirects) {
                     // Cloudflare-verification mode: never let a redirect land on a
@@ -785,7 +789,14 @@ class WebViewActivity : ComponentActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 pageUrl = url
                 detectedVideos.clear()
+                detectedHeaders.clear()
+                detectedIsM3u8.clear()
+                detectedIsMpd.clear()
+                probedUrls.clear()
                 autoLaunched = false
+                if (!autoCloseWhenCloudflarePassed) {
+                    runCatching { view?.evaluateJavascript(STREAM_HOOK_JS, null) }
+                }
                 scanHandler.removeCallbacksAndMessages(null)
                 progressBar.visibility = View.VISIBLE
                 blockedToastShown = false
@@ -822,6 +833,7 @@ class WebViewActivity : ComponentActivity() {
                     pollCloudflarePass()
                     return
                 }
+                view?.evaluateJavascript(STREAM_HOOK_JS, null)
                 view?.evaluateJavascript(VIDEO_POLYFILL_JS, null)
                 view?.evaluateJavascript(STUCK_MONITOR_JS, null)
                 if (translateEnabled) view?.evaluateJavascript(TRANSLATE_JS, null)
@@ -1545,21 +1557,58 @@ class WebViewActivity : ComponentActivity() {
         if (hasFocus) hideSystemBars()
     }
 
+    private fun looksLikeCandidateStream(request: WebResourceRequest, u: String): Boolean {
+        if (request.isForMainFrame) return false
+        val low = u.lowercase()
+        if (low.endsWith(".js") || low.endsWith(".css") || low.endsWith(".png") ||
+            low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".webp") ||
+            low.endsWith(".gif") || low.endsWith(".svg") || low.endsWith(".woff") ||
+            low.endsWith(".woff2") || low.endsWith(".ico") || low.endsWith(".vtt") ||
+            low.endsWith(".srt")
+        ) return false
+        // Skip individual HLS .ts/.m4s segments so we surface the master/variant playlist instead
+        if (low.substringBefore('?').endsWith(".ts") || low.substringBefore('?').endsWith(".m4s")) return false
+        val h = request.requestHeaders
+        if (h?.containsKey("Range") == true) return true
+        val accept = h?.get("Accept")?.lowercase().orEmpty()
+        if (accept.contains("video/") || accept.contains("mpegurl") || accept.contains("dash+xml")) return true
+        return low.contains("m3u8") || low.contains(".mpd") || low.contains("master.txt") ||
+            low.contains("playlist") || low.contains("manifest") || low.contains("m3u8-proxy") ||
+            low.contains("videoplayback")
+    }
+
+    private fun addConfirmedVideo(
+        url: String,
+        headers: Map<String, String>? = null,
+        isM3u8: Boolean = false,
+        isMpd: Boolean = false,
+    ) {
+        if (autoCloseWhenCloudflarePassed) return
+        if (!url.startsWith("http", ignoreCase = true)) return
+        if (isM3u8) detectedIsM3u8[url] = true
+        if (isMpd) detectedIsMpd[url] = true
+        if (!headers.isNullOrEmpty()) detectedHeaders[url] = headers
+        runOnUiThread {
+            if (detectedVideos.add(url)) {
+                videoChip.text = "\u25B6 ${detectedVideos.size} video" +
+                    if (detectedVideos.size > 1) "s" else ""
+                videoChip.visibility = View.VISIBLE
+            }
+        }
+    }
+
     /** Adds [url] to the detected set ONLY after confirming it serves real video. */
-    private fun maybeAddVideo(url: String) {
+    private fun maybeAddVideo(url: String, reqHeaders: Map<String, String>? = null) {
         // Verification view never offers video.
         if (autoCloseWhenCloudflarePassed) return
+        if (!url.startsWith("http", ignoreCase = true)) return
         if (detectedVideos.contains(url)) return
+        if (!probedUrls.add(url)) return
+        val capturedHeaders = reqHeaders?.let { HashMap(it) }
         Thread {
-            val isVideo = isRealVideo(url)
-            if (isVideo) {
-                runOnUiThread {
-                    if (detectedVideos.add(url)) {
-                        videoChip.text = "\u25B6 ${detectedVideos.size} video" +
-                            if (detectedVideos.size > 1) "s" else ""
-                        videoChip.visibility = View.VISIBLE
-                    }
-                }
+            val probe = probeRealVideo(url, capturedHeaders)
+            if (probe != null) {
+                addConfirmedVideo(url, capturedHeaders, isM3u8 = probe.first, isMpd = probe.second)
             }
         }.start()
     }
@@ -1575,29 +1624,34 @@ class WebViewActivity : ComponentActivity() {
             u.contains("/media/") || u.contains("phncdn") || u.contains("streamable")
     }
 
-    /** Fetches a few bytes and decides whether [url] is actual video content. */
-    private fun isRealVideo(url: String): Boolean {
-        // Share the WebView's cookie jar with the probe request — Cloudflare /
-        // auth-token CDNs answer with a 403 (or a challenge page) without it.
+    /** Fetches a few bytes and returns (isM3u8, isMpd) if [url] is actual video content, else null. */
+    private fun probeRealVideo(url: String, reqHeaders: Map<String, String>? = null): Pair<Boolean, Boolean>? {
         val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+        val ref = reqHeaders?.entries?.firstOrNull { it.key.equals("Referer", true) }?.value
+            ?.takeIf { it.isNotBlank() } ?: pageUrl ?: url
+        val origin = reqHeaders?.entries?.firstOrNull { it.key.equals("Origin", true) }?.value
+            ?.takeIf { it.isNotBlank() }
+        val ua = reqHeaders?.entries?.firstOrNull { it.key.equals("User-Agent", true) }?.value
+            ?.takeIf { it.isNotBlank() } ?: (application as HikariApp).effectiveWebViewUa()
         val headers = buildMap {
             put("Range", "bytes=0-2047")
-            put("Referer", pageUrl ?: url)
-            put("User-Agent", (application as HikariApp).effectiveWebViewUa())
+            put("Referer", ref)
+            if (origin != null) put("Origin", origin)
+            put("User-Agent", ua)
             if (!cookie.isNullOrBlank()) put("Cookie", cookie)
         }
-        val r = runCatching { Http.get(url, headers) }.getOrNull() ?: return false
+        val r = runCatching { Http.get(url, headers) }.getOrNull() ?: return null
         r.use { resp ->
-            if (!resp.isSuccessful) return false
+            if (!resp.isSuccessful) return null
             val ct = resp.header("Content-Type")?.lowercase().orEmpty()
-            val body = resp.body?.bytes() ?: return false
-            val head = String(body, 0, minOf(body.size, 2048), Charsets.ISO_8859_1)
+            val body = resp.body?.bytes() ?: return null
+            val head = String(body, 0, minOf(body.size, 2048), Charsets.ISO_8859_1).trimStart()
             return when {
-                head.startsWith("#EXTM3U") -> true // HLS manifest
-                ct.contains("application/dash+xml") || head.contains("<mpd") -> true // DASH
-                ct.contains("video/") -> true // mp4/webm/etc
-                ct.contains("application/octet-stream") && looksLikeMp4(body) -> true
-                else -> false
+                head.startsWith("#EXTM3U") || ct.contains("mpegurl") -> true to false
+                ct.contains("application/dash+xml") || head.contains("<mpd", ignoreCase = true) -> false to true
+                ct.contains("video/") -> false to false
+                ct.contains("application/octet-stream") && looksLikeMp4(body) -> false to false
+                else -> null
             }
         }
     }
@@ -1647,19 +1701,32 @@ class WebViewActivity : ComponentActivity() {
         val cookie = runCatching {
             unique.firstNotNullOfOrNull { CookieManager.getInstance().getCookie(it) }
         }.getOrNull()
+        val defaultUa = (application as HikariApp).effectiveWebViewUa()
         val sources = JSONArray()
         unique.forEach { u ->
+            val reqH = detectedHeaders[u]
+            val uRef = reqH?.entries?.firstOrNull { it.key.equals("Referer", true) }?.value
+                ?.takeIf { it.isNotBlank() } ?: referer
+            val uOrigin = reqH?.entries?.firstOrNull { it.key.equals("Origin", true) }?.value
+                ?.takeIf { it.isNotBlank() }
+                ?: uRef?.let { r -> runCatching { val uri = java.net.URI(r); "${uri.scheme}://${uri.host}" }.getOrNull() }
+            val uUa = reqH?.entries?.firstOrNull { it.key.equals("User-Agent", true) }?.value
+                ?.takeIf { it.isNotBlank() } ?: defaultUa
+            val uCookie = runCatching { CookieManager.getInstance().getCookie(u) }.getOrNull() ?: cookie
             val headers = JSONObject()
-            if (!referer.isNullOrBlank()) headers.put("Referer", referer)
-            headers.put("User-Agent", Http.UA)
-            if (!cookie.isNullOrBlank()) headers.put("Cookie", cookie)
+            if (!uRef.isNullOrBlank()) headers.put("Referer", uRef)
+            if (!uOrigin.isNullOrBlank()) headers.put("Origin", uOrigin)
+            headers.put("User-Agent", uUa)
+            if (!uCookie.isNullOrBlank()) headers.put("Cookie", uCookie)
+            val isM3u8 = detectedIsM3u8[u] == true || u.contains(".m3u8", true)
+            val isMpd = detectedIsMpd[u] == true || u.contains(".mpd", true)
             sources.put(
                 JSONObject()
                     .put("name", "Web · ${urlHost(u)}")
                     .put("url", u)
                     .put("headers", headers)
-                    .put("isM3u8", u.contains(".m3u8", true))
-                    .put("isMpd", u.contains(".mpd", true))
+                    .put("isM3u8", isM3u8)
+                    .put("isMpd", isMpd)
                     .put("subtitles", JSONArray())
             )
         }
@@ -1680,6 +1747,15 @@ class WebViewActivity : ComponentActivity() {
             runCatching { block() }.onFailure {
                 android.util.Log.w("HikariBridge", "$tag failed (swallowed)", it)
             }.getOrNull()
+
+        @android.webkit.JavascriptInterface
+        fun foundVideo(url: String, referer: String, isM3u8: Boolean, isMpd: Boolean) {
+            safe("foundVideo") {
+                if (autoCloseWhenCloudflarePassed || url.isBlank()) return@safe
+                val hdrs = if (referer.isNotBlank()) mapOf("Referer" to referer) else null
+                addConfirmedVideo(url, hdrs, isM3u8 = isM3u8, isMpd = isMpd)
+            }
+        }
 
         @android.webkit.JavascriptInterface
         fun stuckVideo(url: String) {
@@ -2042,6 +2118,79 @@ class WebViewActivity : ComponentActivity() {
               try{
                 new MutationObserver(later).observe(document.documentElement,{childList:true,subtree:true});
               }catch(x){}
+            })();
+        """.trimIndent()
+
+        /** Hooks fetch() and XMLHttpRequest to capture extensionless HLS/DASH
+         *  manifests (e.g. #EXTM3U served via proxy URLs) and blob:/MSE streams. */
+        private val STREAM_HOOK_JS = """
+            (function(){
+              if(window.__hikariStreamHook)return;
+              window.__hikariStreamHook=true;
+              function report(url,ct,text){
+                try{
+                  if(!url||typeof url!=='string'||url.indexOf('http')!==0)return;
+                  var c=(ct||'').toLowerCase();
+                  var t=(text||'').trim();
+                  var isM3u8=t.indexOf('#EXTM3U')===0||c.indexOf('mpegurl')>=0||/\.m3u8(\?|$)/i.test(url);
+                  var isMpd=c.indexOf('dash+xml')>=0||t.indexOf('<MPD')>=0||t.indexOf('<mpd')>=0||/\.mpd(\?|$)/i.test(url);
+                  var isVid=c.indexOf('video/')>=0||/\.mp4(\?|$)/i.test(url);
+                  if(isM3u8||isMpd||isVid){
+                    if(window.HikariBridge&&window.HikariBridge.foundVideo){
+                      window.HikariBridge.foundVideo(url,location.href||'',!!isM3u8,!!isMpd);
+                    }
+                  }
+                }catch(e){}
+              }
+              if(window.fetch){
+                var origFetch=window.fetch;
+                window.fetch=function(input,init){
+                  var reqUrl=typeof input==='string'?input:(input&&input.url?input.url:'');
+                  return origFetch.apply(this,arguments).then(function(resp){
+                    try{
+                      var u=resp.url||reqUrl;
+                      var ct=resp.headers?resp.headers.get('content-type'):'';
+                      var c=(ct||'').toLowerCase();
+                      if(c.indexOf('mpegurl')>=0||c.indexOf('dash+xml')>=0||c.indexOf('video/')>=0){
+                        report(u,c,'');
+                      }else if(c.indexOf('text/')>=0||c.indexOf('octet-stream')>=0||c===''||/m3u8|playlist|master|manifest|proxy|stream/i.test(u)){
+                        resp.clone().text().then(function(txt){
+                          if(txt&&txt.length<500000){
+                            var head=txt.slice(0,256);
+                            if(head.indexOf('#EXTM3U')>=0||head.indexOf('<MPD')>=0||head.indexOf('<mpd')>=0){
+                              report(u,c,head);
+                            }
+                          }
+                        }).catch(function(){});
+                      }
+                    }catch(e){}
+                    return resp;
+                  });
+                };
+              }
+              if(window.XMLHttpRequest){
+                var origOpen=XMLHttpRequest.prototype.open;
+                var origSend=XMLHttpRequest.prototype.send;
+                XMLHttpRequest.prototype.open=function(m,u){
+                  this.__hikariUrl=typeof u==='string'?u:'';
+                  return origOpen.apply(this,arguments);
+                };
+                XMLHttpRequest.prototype.send=function(){
+                  var xhr=this;
+                  xhr.addEventListener('load',function(){
+                    try{
+                      var u=xhr.responseURL||xhr.__hikariUrl||'';
+                      var ct=xhr.getResponseHeader('content-type')||'';
+                      var txt='';
+                      if(!xhr.responseType||xhr.responseType==='text'){
+                        txt=(xhr.responseText||'').slice(0,256);
+                      }
+                      report(u,ct,txt);
+                    }catch(e){}
+                  });
+                  return origSend.apply(this,arguments);
+                };
+              }
             })();
         """.trimIndent()
 
