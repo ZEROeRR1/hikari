@@ -2141,7 +2141,7 @@ class ContentRepository(private val manager: ProviderManager) {
         val originIsIptv = com.hikari.app.data.IptvMark.of(item)
         val originIsException = originIsIptv || SearchScope.isException(item.providerId)
         val oneShot = SearchScope.oneShotOriginOnly?.takeIf { it == item.providerId }
-        if (oneShot == null && !originIsException && SearchScope.allExtensions) return null
+        if (oneShot == null && !originIsException && (SearchScope.allExtensions || (!originIsIptv && (origin == null || !origin.config.enabled)))) return null
         val out = HashSet<String>()
         if (origin != null && origin.config.enabled) {
             out += origin.config.id
@@ -2299,10 +2299,15 @@ class ContentRepository(private val manager: ProviderManager) {
             }
             val primaryTargets = if (!scopeAll) {
                 if (originless) stremioAddons else listOfNotNull(origin)
-            } else if (origin?.config?.type == ProviderType.STREMIO || originless) {
+            } else if (originless) {
+                // App-catalogue / Collection (TMDB) row: only Stremio addons can
+                // resolve a TMDB/IMDb id directly; site scrapers (CS3, Hikari,
+                // Universal, SkyStream, etc.) must go through crossTargets by title.
+                stremioAddons
+            } else if (origin?.config?.type == ProviderType.STREMIO) {
                 // Like the real client: ask every Stremio addon plus the origin.
                 all.filter { p ->
-                    p.config.id == item.providerId || originless ||
+                    p.config.id == item.providerId ||
                         (p.config.type == ProviderType.STREMIO && SearchScope.family(ProviderType.STREMIO))
                 }
             } else {
@@ -2388,7 +2393,7 @@ class ContentRepository(private val manager: ProviderManager) {
                 .filter { it.config.type == ProviderType.STREMIO }
                 .mapTo(HashSet()) { it.config.id }
             val tally = CrossTally()
-            val crossTargets = if (scopeAll) {
+            val crossTargets = if (scopeAll || (originless && !originOnly && oneShotNarrow == null && !trackerBacked)) {
                 crossExtensionTargets(item, origin, all, tally, alsoSkip = stremioPrimaryIds)
             } else if (exceptions.isEmpty()) {
                 emptyList()
