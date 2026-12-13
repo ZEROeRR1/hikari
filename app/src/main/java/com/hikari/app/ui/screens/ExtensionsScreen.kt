@@ -1046,7 +1046,7 @@ class ExtensionsViewModel(app: Application) : AndroidViewModel(app) {
             }
             else -> return@withContext Result.failure(
                 Exception(
-                    "Could not identify "$rawName". Supported local files: .js (Nuvio), .cs3 (CloudStream), " +
+                    "Could not identify \"$rawName\". Supported local files: .js (Nuvio), .cs3 (CloudStream), " +
                         ".hiki (Hikari), .sky (SkyStream), .apk/.ext (Aniyomi/Manga), .m3u/.m3u8 (IPTV), " +
                         "or Universal Scraper .json."
                 )
