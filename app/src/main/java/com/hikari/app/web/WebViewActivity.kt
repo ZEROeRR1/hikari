@@ -62,6 +62,7 @@ class WebViewActivity : ComponentActivity() {
     private lateinit var rootView: LinearLayout
     private var contentFrame: FrameLayout? = null
     private var mouseMode = false
+    private var desktopSiteMode = false
     private var cursorView: View? = null
     private var cursorX = 0f
     private var cursorY = 0f
@@ -70,6 +71,9 @@ class WebViewActivity : ComponentActivity() {
     private val detectedIsM3u8 = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     private val detectedIsMpd = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     private val probedUrls = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val detectedSubtitles = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile private var detectedSeason: Int = 0
+    @Volatile private var detectedEpisode: Int = 0
     private var pageUrl: String? = null
     private var pageTitle: String = ""
     private var startUrl: String = ""
@@ -173,6 +177,46 @@ class WebViewActivity : ComponentActivity() {
 
     private val popupAllowPrefs by lazy {
         getSharedPreferences("webview_popup_allow", MODE_PRIVATE)
+    }
+
+    private val desktopSitePrefs by lazy {
+        getSharedPreferences("webview_desktop_hosts", MODE_PRIVATE)
+    }
+
+    private fun normalizedHost(rawUrl: String?): String? {
+        val h = runCatching {
+            val u = rawUrl?.trim().orEmpty()
+            if (u.isBlank()) null else java.net.URI(u).host
+        }.getOrNull()?.trim()?.trimEnd('.')?.lowercase()
+        return h?.takeIf { it.isNotBlank() }
+    }
+
+    private fun isDesktopHostSaved(rawUrl: String?): Boolean {
+        val h = normalizedHost(rawUrl) ?: return false
+        val saved = desktopSitePrefs.getStringSet("hosts", emptySet()).orEmpty()
+        return saved.any { d -> h == d || h.endsWith(".$d") }
+    }
+
+    private fun setDesktopHostSaved(rawUrl: String?, enabled: Boolean) {
+        val h = normalizedHost(rawUrl) ?: return
+        val cur = desktopSitePrefs.getStringSet("hosts", emptySet()).orEmpty().toMutableSet()
+        if (enabled) cur.add(h) else cur.removeAll { d -> h == d || h.endsWith(".$d") }
+        desktopSitePrefs.edit().putStringSet("hosts", cur).apply()
+    }
+
+    private fun applyDesktopUaForUrl(rawUrl: String?, reloadIfChanged: Boolean = false) {
+        val wantDesktop = desktopSiteMode || isDesktopHostSaved(rawUrl)
+        val prevDesktop = desktopSiteMode
+        desktopSiteMode = wantDesktop
+        val targetUa = if (wantDesktop) DESKTOP_CHROME_UA else (application as HikariApp).effectiveWebViewUa()
+        val uaChanged = webView.settings.userAgentString != targetUa || prevDesktop != wantDesktop
+        webView.settings.userAgentString = targetUa
+        webView.settings.useWideViewPort = true
+        webView.settings.loadWithOverviewMode = true
+        runCatching { popupChild?.settings?.userAgentString = targetUa }
+        if (reloadIfChanged && uaChanged) {
+            webView.reload()
+        }
     }
 
     /** Popup allow/block hosts for this view (Settings → Privacy & Browsing → WebView safety). */
@@ -788,11 +832,23 @@ class WebViewActivity : ComponentActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 pageUrl = url
+                val savedForHost = isDesktopHostSaved(url)
+                if (savedForHost != desktopSiteMode) {
+                    desktopSiteMode = savedForHost
+                    val targetUa = if (desktopSiteMode) DESKTOP_CHROME_UA else (application as HikariApp).effectiveWebViewUa()
+                    webView.settings.userAgentString = targetUa
+                    webView.settings.useWideViewPort = true
+                    webView.settings.loadWithOverviewMode = true
+                }
                 detectedVideos.clear()
                 detectedHeaders.clear()
                 detectedIsM3u8.clear()
                 detectedIsMpd.clear()
+                detectedSubtitles.clear()
                 probedUrls.clear()
+                detectedSeason = 0
+                detectedEpisode = 0
+                updateEpisodeFromUrl(url)
                 autoLaunched = false
                 if (!autoCloseWhenCloudflarePassed) {
                     runCatching { view?.evaluateJavascript(STREAM_HOOK_JS, null) }
@@ -844,6 +900,12 @@ class WebViewActivity : ComponentActivity() {
                         val v = webView
                         if (v == null) return
                         v.evaluateJavascript(STUCK_MONITOR_JS, null)
+                        updateEpisodeFromUrl(pageUrl ?: v.url)
+                        v.evaluateJavascript(SUBTITLE_SCAN_JS) { subRes ->
+                            extractSubtitlePairs(subRes).forEach { (sUrl, sLang) ->
+                                detectedSubtitles.putIfAbsent(sUrl, sLang)
+                            }
+                        }
                         v.evaluateJavascript(VIDEO_SCAN_JS) { res ->
                             for (u in extractUrls(res)) maybeAddVideo(u)
                         }
@@ -853,6 +915,7 @@ class WebViewActivity : ComponentActivity() {
                         scanHandler.postDelayed(this, 2500)
                     }
                 }
+                runCatching { view?.evaluateJavascript(CLIENT_ERROR_GUARD_JS, null) }
                 scanRunnable = r
                 scanHandler.postDelayed(r, 1500)
             }
@@ -903,7 +966,7 @@ class WebViewActivity : ComponentActivity() {
                     setBackgroundColor(0xFF000000.toInt())
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
-                    settings.userAgentString = (application as HikariApp).effectiveWebViewUa()
+                    settings.userAgentString = if (desktopSiteMode) DESKTOP_CHROME_UA else (application as HikariApp).effectiveWebViewUa()
                     webViewClient = object : WebViewClient() {
                         private var relayed = false
 
@@ -1093,6 +1156,7 @@ class WebViewActivity : ComponentActivity() {
         menu.menu.add(0, 9, 9, "\u2715 Clear all blocks")
         if (translateEnabled) menu.menu.add(0, 10, 10, "\u2716 Translation off")
         menu.menu.add(0, 12, 12, if (mouseMode) "\u2716 Mouse cursor off" else "\u2316 Mouse cursor on")
+        menu.menu.add(0, 15, 13, if (desktopSiteMode) "\u2716 Desktop site off" else "\uD83D\uDDA5 Desktop site")
         val menuHost = currentPageHost()?.trim()?.trimEnd('.').orEmpty()
         if (menuHost.isNotBlank()) {
             val siteOpen = AdBlocker.matches(menuHost, whitelistDomains)
@@ -1136,6 +1200,7 @@ class WebViewActivity : ComponentActivity() {
                 12 -> toggleMouse()
                 13 -> toggleSiteAdblock()
                 14 -> blockAdSite()
+                15 -> toggleDesktopSite()
             }
             true
         }
@@ -1200,6 +1265,28 @@ class WebViewActivity : ComponentActivity() {
                 webView.reload()
             }
         }
+    }
+
+    private fun toggleDesktopSite() {
+        val nextState = !desktopSiteMode
+        desktopSiteMode = nextState
+        val activeUrl = pageUrl ?: webView.url ?: startUrl
+        val hostLabel = normalizedHost(activeUrl)
+        setDesktopHostSaved(activeUrl, nextState)
+        val baseUa = (application as HikariApp).effectiveWebViewUa()
+        webView.settings.userAgentString = if (nextState) DESKTOP_CHROME_UA else baseUa
+        webView.settings.useWideViewPort = true
+        webView.settings.loadWithOverviewMode = true
+        runCatching { popupChild?.settings?.userAgentString = webView.settings.userAgentString }
+        val msg = if (nextState) {
+            if (hostLabel != null) "Desktop site ON for $hostLabel (remembered)"
+            else I18n.t("Desktop site ON")
+        } else {
+            if (hostLabel != null) "Desktop site OFF for $hostLabel"
+            else I18n.t("Desktop site OFF")
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        webView.reload()
     }
 
     private fun toggleMouse() {
@@ -1571,10 +1658,14 @@ class WebViewActivity : ComponentActivity() {
         val h = request.requestHeaders
         if (h?.containsKey("Range") == true) return true
         val accept = h?.get("Accept")?.lowercase().orEmpty()
-        if (accept.contains("video/") || accept.contains("mpegurl") || accept.contains("dash+xml")) return true
-        return low.contains("m3u8") || low.contains(".mpd") || low.contains("master.txt") ||
+        if (accept.contains("video/") || accept.contains("mpegurl") || accept.contains("dash+xml") ||
+            accept.contains("application/octet-stream")
+        ) return true
+        return low.contains("m3u8") || low.contains(".mpd") || low.contains(".mp4") ||
+            low.contains(".mkv") || low.contains(".webm") || low.contains("master.txt") ||
             low.contains("playlist") || low.contains("manifest") || low.contains("m3u8-proxy") ||
-            low.contains("videoplayback")
+            low.contains("videoplayback") || low.contains("/stream") || low.contains("/hls/") ||
+            low.contains("/dash/") || low.contains("index.m3u8") || low.contains("chunklist")
     }
 
     private fun addConfirmedVideo(
@@ -1646,14 +1737,22 @@ class WebViewActivity : ComponentActivity() {
             val ct = resp.header("Content-Type")?.lowercase().orEmpty()
             val body = resp.body?.bytes() ?: return null
             val head = String(body, 0, minOf(body.size, 2048), Charsets.ISO_8859_1).trimStart()
+            val lowUrl = url.lowercase()
             return when {
-                head.startsWith("#EXTM3U") || ct.contains("mpegurl") -> true to false
-                ct.contains("application/dash+xml") || head.contains("<mpd", ignoreCase = true) -> false to true
+                head.startsWith("#EXTM3U") || ct.contains("mpegurl") || lowUrl.contains("m3u8") -> true to false
+                ct.contains("application/dash+xml") || head.contains("<mpd", ignoreCase = true) || lowUrl.contains(".mpd") -> false to true
                 ct.contains("video/") -> false to false
-                ct.contains("application/octet-stream") && looksLikeMp4(body) -> false to false
+                ct.contains("application/octet-stream") && (looksLikeMp4(body) || looksLikeMkvOrWebm(body) || body.size >= 512) -> false to false
+                head.contains("#EXT-X-STREAM-INF") || head.contains("#EXT-X-TARGETDURATION") -> true to false
                 else -> null
             }
         }
+    }
+
+    private fun looksLikeMkvOrWebm(b: ByteArray): Boolean {
+        if (b.size < 4) return false
+        // EBML header for Matroska (.mkv) / WebM: 1A 45 DF A3
+        return b[0] == 0x1A.toByte() && b[1] == 0x45.toByte() && b[2] == 0xDF.toByte() && b[3] == 0xA3.toByte()
     }
 
     private fun looksLikeMp4(b: ByteArray): Boolean {
@@ -1720,22 +1819,73 @@ class WebViewActivity : ComponentActivity() {
             if (!uCookie.isNullOrBlank()) headers.put("Cookie", uCookie)
             val isM3u8 = detectedIsM3u8[u] == true || u.contains(".m3u8", true)
             val isMpd = detectedIsMpd[u] == true || u.contains(".mpd", true)
+            val epSuffix = if (detectedSeason > 0 && detectedEpisode > 0) {
+                " · S${detectedSeason}E${detectedEpisode}"
+            } else if (detectedEpisode > 0) {
+                " · Ep ${detectedEpisode}"
+            } else ""
+            val subsArray = JSONArray()
+            detectedSubtitles.forEach { (sUrl, sLang) ->
+                subsArray.put(JSONObject().put("lang", sLang).put("url", sUrl))
+            }
             sources.put(
                 JSONObject()
-                    .put("name", "Web · ${urlHost(u)}")
+                    .put("name", "Web · ${urlHost(u)}$epSuffix")
                     .put("url", u)
                     .put("headers", headers)
                     .put("isM3u8", isM3u8)
                     .put("isMpd", isMpd)
-                    .put("subtitles", JSONArray())
+                    .put("subtitles", subsArray)
             )
         }
+        val fullTitle = if (detectedSeason > 0 && detectedEpisode > 0 &&
+            !pageTitle.contains("S${detectedSeason}E${detectedEpisode}", ignoreCase = true)
+        ) {
+            "$pageTitle · S${detectedSeason}E${detectedEpisode}"
+        } else pageTitle
         startActivity(
             Intent(this, PlayerActivity::class.java).apply {
-                putExtra("title", pageTitle)
+                putExtra("title", fullTitle)
                 putExtra("sources", sources.toString())
+                if (detectedSeason > 0) putExtra("season", detectedSeason)
+                if (detectedEpisode > 0) putExtra("episode", detectedEpisode)
             }
         )
+    }
+
+    private fun updateEpisodeFromUrl(rawUrl: String?) {
+        val u = rawUrl.orEmpty()
+        if (u.isBlank()) return
+        Regex("""/watch/(?:tv|series)/[^/]+/(\d+)/(\d+)""", RegexOption.IGNORE_CASE).find(u)?.let { m ->
+            m.groupValues[1].toIntOrNull()?.takeIf { it > 0 }?.let { detectedSeason = it }
+            m.groupValues[2].toIntOrNull()?.takeIf { it > 0 }?.let { detectedEpisode = it }
+            return
+        }
+        Regex("""(?i)[?&/](?:s|season)[=_-]?(\d+)[&/_-]*(?:e|ep|episode)[=_-]?(\d+)""").find(u)?.let { m ->
+            m.groupValues[1].toIntOrNull()?.takeIf { it > 0 }?.let { detectedSeason = it }
+            m.groupValues[2].toIntOrNull()?.takeIf { it > 0 }?.let { detectedEpisode = it }
+            return
+        }
+        Regex("""(?i)(?:episode|ep)[=_-](\d+)""").find(u)?.let { m ->
+            m.groupValues[1].toIntOrNull()?.takeIf { it > 0 }?.let { detectedEpisode = it }
+        }
+    }
+
+    private fun extractSubtitlePairs(jsonArrayLiteral: String): List<Pair<String, String>> {
+        val t = jsonArrayLiteral.trim()
+        val start = t.indexOf('[')
+        val end = t.lastIndexOf(']')
+        if (start < 0 || end <= start) return emptyList()
+        return runCatching {
+            val arr = JSONArray(t.substring(start, end + 1))
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val u = o.optString("url").trim()
+                if (!u.startsWith("http", ignoreCase = true)) return@mapNotNull null
+                val lang = o.optString("lang").trim().ifBlank { "Sub" }
+                u to lang
+            }
+        }.getOrDefault(emptyList())
     }
 
     private fun urlHost(u: String): String = runCatching {
@@ -1747,6 +1897,38 @@ class WebViewActivity : ComponentActivity() {
             runCatching { block() }.onFailure {
                 android.util.Log.w("HikariBridge", "$tag failed (swallowed)", it)
             }.getOrNull()
+
+        @android.webkit.JavascriptInterface
+        fun reportClientError(reason: String) {
+            safe("reportClientError") {
+                if (autoCloseWhenCloudflarePassed) return@safe
+                runOnUiThread {
+                    safe("reportClientError.ui") {
+                        webView.evaluateJavascript(VIDEO_SCAN_JS) { res ->
+                            for (u in extractUrls(res)) maybeAddVideo(u)
+                        }
+                    }
+                }
+            }
+        }
+
+        @android.webkit.JavascriptInterface
+        fun reportEpisode(season: Int, episode: Int) {
+            safe("reportEpisode") {
+                if (season > 0) detectedSeason = season
+                if (episode > 0) detectedEpisode = episode
+            }
+        }
+
+        @android.webkit.JavascriptInterface
+        fun foundSubtitle(url: String, lang: String) {
+            safe("foundSubtitle") {
+                if (autoCloseWhenCloudflarePassed || url.isBlank()) return@safe
+                if (url.startsWith("http", ignoreCase = true)) {
+                    detectedSubtitles.putIfAbsent(url.trim(), lang.ifBlank { "Sub" })
+                }
+            }
+        }
 
         @android.webkit.JavascriptInterface
         fun foundVideo(url: String, referer: String, isM3u8: Boolean, isMpd: Boolean) {
@@ -1903,6 +2085,9 @@ class WebViewActivity : ComponentActivity() {
         private const val VERIFY_NO_CHALLENGE_POLLS = 12
 
         private const val MAX_RENDER_RESTARTS = 1
+
+        private const val DESKTOP_CHROME_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
         /** HLS/DASH/MP4 URLs ending the request path (optional query). */
         private val VIDEO_URL_RE =
@@ -2136,6 +2321,10 @@ class WebViewActivity : ComponentActivity() {
                   var isMpd=c.indexOf('dash+xml')>=0||t.indexOf('<MPD')>=0||t.indexOf('<mpd')>=0||/\.mpd(\?|$)/i.test(url);
                   var isVid=c.indexOf('video/')>=0||/\.mp4(\?|$)/i.test(url);
                   if(isM3u8||isMpd||isVid){
+                    try{
+                      window.__hikariCapturedStreams=window.__hikariCapturedStreams||[];
+                      if(window.__hikariCapturedStreams.indexOf(url)<0)window.__hikariCapturedStreams.push(url);
+                    }catch(x){}
                     if(window.HikariBridge&&window.HikariBridge.foundVideo){
                       window.HikariBridge.foundVideo(url,location.href||'',!!isM3u8,!!isMpd);
                     }
@@ -2254,24 +2443,72 @@ class WebViewActivity : ComponentActivity() {
             })();
         """.trimIndent()
 
-        /** Returns the current page's <video>/<source> URLs as a JSON array string. */
+        /** Returns the current page's <video>/<source>/iframe/data-src stream URLs and episode hints. */
         private val VIDEO_SCAN_JS = """
             (function(){
               var out=[];
-              try{
-                document.querySelectorAll('video').forEach(function(v){
-                  var s=v.currentSrc||v.src||(v.querySelector('source')&&v.querySelector('source').src)||(v.getAttribute('data-src')||'');
-                  if(s&&s.indexOf('blob:')!==0)out.push(s);
+              var re=/https?:\/\/[^\s"'<>\\]+?(?:\.(?:m3u8|mp4|mpd|mkv|webm)(?:\?[^\s"'<>\\]*)?|(?:m3u8|playlist|master|manifest|stream|videoplayback)[^\s"'<>\\]*)/gi;
+              function addUrl(u){
+                if(!u||typeof u!=='string')return;
+                u=u.replace(/\\u002F/gi,'/').replace(/\\\//g,'/').replace(/&amp;/g,'&').trim();
+                if(u.indexOf('http')===0&&out.indexOf(u)<0)out.push(u);
+              }
+              function scanRoot(root){
+                if(!root||!root.querySelectorAll)return;
+                root.querySelectorAll('video').forEach(function(v){
+                  var s=v.currentSrc||v.src||(v.querySelector('source')&&v.querySelector('source').src)||v.getAttribute('data-src')||v.getAttribute('data-video')||v.getAttribute('data-stream')||v.getAttribute('data-file')||'';
+                  if(s&&s.indexOf('blob:')!==0)addUrl(s);
+                  if(v.__hikariLastSrc&&v.__hikariLastSrc.indexOf('http')===0)addUrl(v.__hikariLastSrc);
+                  if(v.shadowRoot)scanRoot(v.shadowRoot);
                 });
-                document.querySelectorAll('video source').forEach(function(s){if(s.src&&s.src.indexOf('blob:')!==0)out.push(s.src);});
+                root.querySelectorAll('video source,source,[data-src],[data-video],[data-stream],[data-file]').forEach(function(el){
+                  var cand=el.src||el.getAttribute('data-src')||el.getAttribute('data-video')||el.getAttribute('data-stream')||el.getAttribute('data-file')||'';
+                  if(cand&&cand.indexOf('blob:')!==0)addUrl(cand);
+                });
+                root.querySelectorAll('iframe').forEach(function(f){
+                  addUrl(f.src||f.getAttribute('data-src')||'');
+                  try{
+                    var doc=f.contentDocument;
+                    if(doc)scanRoot(doc);
+                  }catch(x){}
+                });
+              }
+              try{
+                var mUrl=location.href.match(/\/watch\/(?:tv|series)\/[^/]+\/(\d+)\/(\d+)/i);
+                if(mUrl&&window.HikariBridge&&window.HikariBridge.reportEpisode){
+                  window.HikariBridge.reportEpisode(parseInt(mUrl[1],10)||0,parseInt(mUrl[2],10)||0);
+                }
+                var activeEp=document.querySelector('[class*="episode"][class*="active"],[data-active="true"],[aria-selected="true"]');
+                if(activeEp){
+                  var txt=(activeEp.getAttribute('data-ep')||activeEp.getAttribute('data-episode')||activeEp.innerText||'');
+                  var em=txt.match(/(?:s(\d+)\s*e|episode\s*|ep\.?\s*|^)(\d+)/i);
+                  if(em&&window.HikariBridge&&window.HikariBridge.reportEpisode){
+                    window.HikariBridge.reportEpisode(parseInt(em[1],10)||0,parseInt(em[2],10)||0);
+                  }
+                }
+                scanRoot(document);
+                try{
+                  if(window.jwplayer&&typeof window.jwplayer==='function'){
+                    var jw=window.jwplayer();
+                    if(jw&&typeof jw.getPlaylist==='function'){
+                      var pl=jw.getPlaylist()||[];
+                      pl.forEach(function(it){
+                        if(it&&it.file)addUrl(it.file);
+                        if(it&&Array.isArray(it.sources))it.sources.forEach(function(sc){if(sc&&sc.file)addUrl(sc.file);});
+                      });
+                    }
+                  }
+                }catch(x){}
+                if(Array.isArray(window.__hikariCapturedStreams)){
+                  window.__hikariCapturedStreams.forEach(function(u){addUrl(u);});
+                }
+                var html=(document.documentElement&&document.documentElement.innerHTML)||'';
+                var matches=html.match(re)||[];
+                for(var i=0;i<matches.length&&i<35;i++)addUrl(matches[i]);
               }catch(e){}
               return JSON.stringify(out);
             })();
-        """.trimIndent()
-
-        /** True when any <video> on the page is actively playing (used to drop
-         *  ad popups that players open on click during playback). */
-        private val VIDEO_PLAYING_JS = """
+        """.trimIndent()\n\n        private val VIDEO_PLAYING_JS = """
             (function(){
               try{
                 var vs=document.querySelectorAll('video');
@@ -2317,6 +2554,30 @@ class WebViewActivity : ComponentActivity() {
               }
               setInterval(tick,2000);
               tick();
+            })();
+        """.trimIndent()
+
+        private val CLIENT_ERROR_GUARD_JS = """
+            (function(){
+              if(window.__hikariClientErrGuard)return;
+              window.__hikariClientErrGuard=true;
+              var triggered=false;
+              function check(){
+                if(triggered)return;
+                try{
+                  var txt=(document.body&&(document.body.innerText||document.body.textContent)||'').toLowerCase();
+                  if(!txt||txt.length<8)return;
+                  var hit=/android.*error|client[ -]?side error|unsupported device|unsupported browser|not supported on android|player error|playback error|media source error|unable to play/i.test(txt);
+                  if(hit){
+                    triggered=true;
+                    if(window.HikariBridge&&window.HikariBridge.reportClientError){
+                      window.HikariBridge.reportClientError(txt.slice(0,120));
+                    }
+                  }
+                }catch(e){}
+              }
+              setTimeout(check,1800);
+              setTimeout(check,4200);
             })();
         """.trimIndent()
 
