@@ -839,6 +839,7 @@ class WebViewActivity : ComponentActivity() {
                     webView.settings.userAgentString = targetUa
                     webView.settings.useWideViewPort = true
                     webView.settings.loadWithOverviewMode = true
+                    webView.setInitialScale(0)
                 }
                 detectedVideos.clear()
                 detectedHeaders.clear()
@@ -879,6 +880,9 @@ class WebViewActivity : ComponentActivity() {
                     for (js in UserscriptManager.scriptsFor(url, atStart = false)) {
                         runCatching { view?.evaluateJavascript(js, null) }
                     }
+                }
+                if (desktopSiteMode) {
+                    view?.evaluateJavascript(DESKTOP_VIEWPORT_JS, null)
                 }
                 view?.evaluateJavascript(AD_CLEAN_JS, null)
                 view?.evaluateJavascript(PROMO_CLEAN_JS, null)
@@ -1277,6 +1281,7 @@ class WebViewActivity : ComponentActivity() {
         webView.settings.userAgentString = if (nextState) DESKTOP_CHROME_UA else baseUa
         webView.settings.useWideViewPort = true
         webView.settings.loadWithOverviewMode = true
+        webView.setInitialScale(0)
         runCatching { popupChild?.settings?.userAgentString = webView.settings.userAgentString }
         val msg = if (nextState) {
             if (hostLabel != null) "Desktop site ON for $hostLabel (remembered)"
@@ -2096,6 +2101,22 @@ class WebViewActivity : ComponentActivity() {
         /** Hides ad containers. HIDING (not removing) keeps page scripts that
          *  query these elements working, and videos are never touched — the
          *  site's own player stays intact. */
+        /** Overrides mobile width=device-width viewports when Desktop site is enabled
+         *  so wide desktop layouts zoom out to fit the phone screen cleanly. */
+        private val DESKTOP_VIEWPORT_JS = """
+            (function(){
+              try{
+                var meta=document.querySelector('meta[name="viewport"]');
+                if(!meta){
+                  meta=document.createElement('meta');
+                  meta.name='viewport';
+                  (document.head||document.documentElement).appendChild(meta);
+                }
+                meta.setAttribute('content','width=1280, user-scalable=yes');
+              }catch(e){}
+            })();
+        """.trimIndent()
+
         private val AD_CLEAN_JS = """
             (function(){
               var SEL=[
