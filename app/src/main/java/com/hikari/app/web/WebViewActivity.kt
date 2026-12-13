@@ -225,6 +225,42 @@ class WebViewActivity : ComponentActivity() {
         webView.settings.loadWithOverviewMode = true
         webView.settings.textZoom = 100
         webView.setInitialScale(0)
+        val frame = contentFrame ?: return
+        val w = frame.width
+        val h = frame.height
+        if (w <= 0 || h <= 0) return
+        val isPortrait = h > w
+        val targetWidthPx = (980f * resources.displayMetrics.density).toInt()
+        val lp = (webView.layoutParams as? FrameLayout.LayoutParams)
+            ?: FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        if (desktopSiteMode && isPortrait && w < targetWidthPx) {
+            val scale = w.toFloat() / targetWidthPx.toFloat()
+            val targetHeightPx = (h.toFloat() / scale).toInt().coerceAtLeast(h)
+            if (lp.width != targetWidthPx || lp.height != targetHeightPx) {
+                lp.width = targetWidthPx
+                lp.height = targetHeightPx
+                webView.layoutParams = lp
+            }
+            webView.pivotX = 0f
+            webView.pivotY = 0f
+            webView.scaleX = scale
+            webView.scaleY = scale
+        } else {
+            if (lp.width != ViewGroup.LayoutParams.MATCH_PARENT ||
+                lp.height != ViewGroup.LayoutParams.MATCH_PARENT
+            ) {
+                lp.width = ViewGroup.LayoutParams.MATCH_PARENT
+                lp.height = ViewGroup.LayoutParams.MATCH_PARENT
+                webView.layoutParams = lp
+            }
+            webView.pivotX = 0f
+            webView.pivotY = 0f
+            webView.scaleX = 1f
+            webView.scaleY = 1f
+        }
     }
 
     /** Popup allow/block hosts for this view (Settings → Privacy & Browsing → WebView safety). */
@@ -551,7 +587,13 @@ class WebViewActivity : ComponentActivity() {
             addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }
         setContentView(rootView)
-        contentFrame = rootView.getChildAt(1) as? FrameLayout
+        contentFrame = (rootView.getChildAt(1) as? FrameLayout)?.apply {
+            addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+                if ((r - l) != (or - ol) || (b - t) != (ob - ot)) {
+                    applyDesktopScale()
+                }
+            }
+        }
         mouseMode = com.hikari.app.tv.MouseMode.enabled
         if (mouseMode) showCursor(center = true)
         val pillLp = togglePill.layoutParams as FrameLayout.LayoutParams
@@ -859,9 +901,6 @@ class WebViewActivity : ComponentActivity() {
                 detectedEpisode = 0
                 updateEpisodeFromUrl(url)
                 autoLaunched = false
-                if (desktopSiteMode) {
-                    runCatching { view?.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }
-                }
                 if (!autoCloseWhenCloudflarePassed) {
                     runCatching { view?.evaluateJavascript(STREAM_HOOK_JS, null) }
                 }
@@ -891,9 +930,6 @@ class WebViewActivity : ComponentActivity() {
                     for (js in UserscriptManager.scriptsFor(url, atStart = false)) {
                         runCatching { view?.evaluateJavascript(js, null) }
                     }
-                }
-                if (desktopSiteMode) {
-                    view?.evaluateJavascript(DESKTOP_VIEWPORT_JS, null)
                 }
                 view?.evaluateJavascript(AD_CLEAN_JS, null)
                 view?.evaluateJavascript(PROMO_CLEAN_JS, null)
@@ -1663,9 +1699,6 @@ class WebViewActivity : ComponentActivity() {
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         applyDesktopScale()
-        if (desktopSiteMode) {
-            runCatching { webView.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }
-        }
     }
 
     private fun looksLikeCandidateStream(request: WebResourceRequest, u: String): Boolean {
@@ -2120,40 +2153,6 @@ class WebViewActivity : ComponentActivity() {
         /** Hides ad containers. HIDING (not removing) keeps page scripts that
          *  query these elements working, and videos are never touched — the
          *  site's own player stays intact. */
-        /** Overrides mobile width=device-width viewports when Desktop site is enabled
-         *  so wide desktop layouts zoom out to fit the phone screen cleanly. */
-        private val DESKTOP_VIEWPORT_JS = """
-            (function(){
-              var TARGET='width=980, user-scalable=yes';
-              function applyVp(){
-                try{
-                  var head=document.head||document.documentElement;
-                  if(!head)return;
-                  var metas=document.querySelectorAll('meta[name="viewport"]');
-                  if(!metas.length){
-                    var m=document.createElement('meta');
-                    m.name='viewport';
-                    m.setAttribute('content',TARGET);
-                    head.appendChild(m);
-                  }else{
-                    for(var i=0;i<metas.length;i++){
-                      if(metas[i].getAttribute('content')!==TARGET){
-                        metas[i].setAttribute('content',TARGET);
-                      }
-                    }
-                  }
-                }catch(e){}
-              }
-              applyVp();
-              if(!window.__hikariVpObs){
-                window.__hikariVpObs=true;
-                try{
-                  new MutationObserver(applyVp).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['content']});
-                }catch(e){}
-              }
-            })();
-        """.trimIndent()
-
         private val AD_CLEAN_JS = """
             (function(){
               var SEL=[
