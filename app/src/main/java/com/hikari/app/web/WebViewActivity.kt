@@ -63,6 +63,7 @@ class WebViewActivity : ComponentActivity() {
     private var contentFrame: FrameLayout? = null
     private var mouseMode = false
     private var desktopSiteMode = false
+    private var userManuallyZoomed = false
     private var cursorView: View? = null
     private var cursorX = 0f
     private var cursorY = 0f
@@ -246,7 +247,31 @@ class WebViewActivity : ComponentActivity() {
         webView.setInitialScale(0)
         if (desktopSiteMode) {
             runCatching { webView.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }
+            zoomOutDesktopToFit()
+        } else {
+            runCatching { webView.evaluateJavascript(DESKTOP_VIEWPORT_CLEANUP_JS, null) }
         }
+    }
+
+    private fun zoomOutDesktopToFit(force: Boolean = false) {
+        val isPortrait = resources.configuration.orientation ==
+            android.content.res.Configuration.ORIENTATION_PORTRAIT
+        if (!desktopSiteMode || !isPortrait) return
+        if (userManuallyZoomed && !force) return
+        fun performZoomOut() {
+            if (!desktopSiteMode || isFinishing || isDestroyed) return
+            if (userManuallyZoomed && !force) return
+            val nowPortrait = resources.configuration.orientation ==
+                android.content.res.Configuration.ORIENTATION_PORTRAIT
+            if (!nowPortrait) return
+            var steps = 0
+            while (steps < 12 && webView.canZoomOut()) {
+                if (!webView.zoomOut()) break
+                steps++
+            }
+        }
+        webView.post { performZoomOut() }
+        webView.postDelayed({ performZoomOut() }, 250L)
     }
 
     /** Popup allow/block hosts for this view (Settings → Privacy & Browsing → WebView safety). */
@@ -534,6 +559,12 @@ class WebViewActivity : ComponentActivity() {
             return
         }
         webView.addJavascriptInterface(HikariJsBridge(), "HikariBridge")
+        webView.setOnTouchListener { _, ev ->
+            if (ev.pointerCount >= 2) {
+                userManuallyZoomed = true
+            }
+            false
+        }
 
         val togglePill = TextView(this).apply {
             text = I18n.t("\u22EF")
@@ -888,8 +919,33 @@ class WebViewActivity : ComponentActivity() {
                 return null
             }
 
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                super.onPageCommitVisible(view, url)
+                if (desktopSiteMode) {
+                    runCatching { view?.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }
+                    zoomOutDesktopToFit()
+                }
+            }
+
+            override fun onScaleChanged(view: WebView?, oldScale: Float, newScale: Float) {
+                super.onScaleChanged(view, oldScale, newScale)
+                if (!desktopSiteMode) return
+                val isPortrait = resources.configuration.orientation ==
+                    android.content.res.Configuration.ORIENTATION_PORTRAIT
+                if (!isPortrait) return
+                val widthPx = (contentFrame?.width ?: view?.width ?: 0).toFloat()
+                if (widthPx <= 0f) return
+                val fitScale = widthPx / 980f
+                if (newScale > fitScale * 1.15f && !userManuallyZoomed) {
+                    zoomOutDesktopToFit()
+                } else if (newScale <= fitScale * 1.15f) {
+                    userManuallyZoomed = false
+                }
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 pageUrl = url
+                userManuallyZoomed = false
                 val savedForHost = isDesktopHostSaved(url)
                 if (savedForHost != desktopSiteMode) {
                     desktopSiteMode = savedForHost
@@ -944,6 +1000,7 @@ class WebViewActivity : ComponentActivity() {
                 }
                 if (desktopSiteMode) {
                     view?.evaluateJavascript(DESKTOP_VIEWPORT_JS, null)
+                    zoomOutDesktopToFit()
                 }
                 view?.evaluateJavascript(AD_CLEAN_JS, null)
                 view?.evaluateJavascript(PROMO_CLEAN_JS, null)
@@ -1338,6 +1395,7 @@ class WebViewActivity : ComponentActivity() {
     private fun toggleDesktopSite() {
         val nextState = !desktopSiteMode
         desktopSiteMode = nextState
+        userManuallyZoomed = false
         val activeUrl = pageUrl ?: webView.url ?: startUrl
         val hostLabel = normalizedHost(activeUrl)
         setDesktopHostSaved(activeUrl, nextState)
@@ -1723,6 +1781,7 @@ class WebViewActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        userManuallyZoomed = false
         applyDesktopScale()
     }
 
@@ -2219,12 +2278,25 @@ class WebViewActivity : ComponentActivity() {
                 }catch(e){}
               }
               applyVp();
+              window.__hikariDesktopActive=true;
               if(!window.__hikariVpObs){
                 window.__hikariVpObs=true;
                 try{
-                  new MutationObserver(applyVp).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['content']});
+                  new MutationObserver(function(){
+                    if(window.__hikariDesktopActive) applyVp();
+                  }).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['content']});
                 }catch(e){}
               }
+            })();
+        """.trimIndent()
+
+        private val DESKTOP_VIEWPORT_CLEANUP_JS = """
+            (function(){
+              try{
+                window.__hikariDesktopActive=false;
+                var st=document.getElementById('hikari-desktop-vp');
+                if(st&&st.parentNode)st.parentNode.removeChild(st);
+              }catch(e){}
             })();
         """.trimIndent()
 
