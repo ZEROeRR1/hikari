@@ -2510,6 +2510,21 @@ class WebViewActivity : ComponentActivity() {
             })();
         """.trimIndent()
 
+        private val SUBTITLE_SCAN_JS = """
+            (function(){
+              var subs=[];
+              try{
+                document.querySelectorAll('track').forEach(function(t){
+                  var u=t.src||t.getAttribute('src')||'';
+                  if(u&&u.indexOf('http')===0){
+                    subs.push({url:u,lang:t.srclang||t.label||'Sub'});
+                  }
+                });
+              }catch(e){}
+              return JSON.stringify(subs);
+            })();
+        """.trimIndent()
+
         private val VIDEO_PLAYING_JS = """
             (function(){
               try{
