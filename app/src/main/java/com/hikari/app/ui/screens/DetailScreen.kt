@@ -922,7 +922,7 @@ class DetailViewModel(app: Application) : AndroidViewModel(app) {
                 ?: if (isIptv) null else englishSearchName(title, isTmdbRow)
             val lookupNames = listOfNotNull(title.takeIf { it.isNotBlank() }, originalName)
                 .distinctBy { it.lowercase() }
-            val activeProvider = if (manager.byId(providerId) != null || isTrackerRow) {
+            val activeProvider = if (manager.byId(providerId) != null || isTmdbRow || isTrackerRow) {
                 providerId
             } else {
                 remapMissingProvider(providerId, lookupNames) ?: providerId
