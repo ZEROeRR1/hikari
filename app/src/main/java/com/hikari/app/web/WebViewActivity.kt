@@ -214,9 +214,17 @@ class WebViewActivity : ComponentActivity() {
         webView.settings.useWideViewPort = true
         webView.settings.loadWithOverviewMode = true
         runCatching { popupChild?.settings?.userAgentString = targetUa }
+        applyDesktopScale()
         if (reloadIfChanged && uaChanged) {
             webView.reload()
         }
+    }
+
+    private fun applyDesktopScale() {
+        webView.settings.useWideViewPort = true
+        webView.settings.loadWithOverviewMode = true
+        webView.settings.textZoom = 100
+        webView.setInitialScale(0)
     }
 
     /** Popup allow/block hosts for this view (Settings → Privacy & Browsing → WebView safety). */
@@ -839,7 +847,7 @@ class WebViewActivity : ComponentActivity() {
                     webView.settings.userAgentString = targetUa
                     webView.settings.useWideViewPort = true
                     webView.settings.loadWithOverviewMode = true
-                    webView.setInitialScale(0)
+                    applyDesktopScale()
                 }
                 detectedVideos.clear()
                 detectedHeaders.clear()
@@ -851,6 +859,9 @@ class WebViewActivity : ComponentActivity() {
                 detectedEpisode = 0
                 updateEpisodeFromUrl(url)
                 autoLaunched = false
+                if (desktopSiteMode) {
+                    runCatching { view?.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }
+                }
                 if (!autoCloseWhenCloudflarePassed) {
                     runCatching { view?.evaluateJavascript(STREAM_HOOK_JS, null) }
                 }
@@ -1281,7 +1292,7 @@ class WebViewActivity : ComponentActivity() {
         webView.settings.userAgentString = if (nextState) DESKTOP_CHROME_UA else baseUa
         webView.settings.useWideViewPort = true
         webView.settings.loadWithOverviewMode = true
-        webView.setInitialScale(0)
+        applyDesktopScale()
         runCatching { popupChild?.settings?.userAgentString = webView.settings.userAgentString }
         val msg = if (nextState) {
             if (hostLabel != null) "Desktop site ON for $hostLabel (remembered)"
@@ -1647,6 +1658,14 @@ class WebViewActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) hideSystemBars()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyDesktopScale()
+        if (desktopSiteMode) {
+            runCatching { webView.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }
+        }
     }
 
     private fun looksLikeCandidateStream(request: WebResourceRequest, u: String): Boolean {
@@ -2105,15 +2124,33 @@ class WebViewActivity : ComponentActivity() {
          *  so wide desktop layouts zoom out to fit the phone screen cleanly. */
         private val DESKTOP_VIEWPORT_JS = """
             (function(){
-              try{
-                var meta=document.querySelector('meta[name="viewport"]');
-                if(!meta){
-                  meta=document.createElement('meta');
-                  meta.name='viewport';
-                  (document.head||document.documentElement).appendChild(meta);
-                }
-                meta.setAttribute('content','width=1280, user-scalable=yes');
-              }catch(e){}
+              var TARGET='width=980, user-scalable=yes';
+              function applyVp(){
+                try{
+                  var head=document.head||document.documentElement;
+                  if(!head)return;
+                  var metas=document.querySelectorAll('meta[name="viewport"]');
+                  if(!metas.length){
+                    var m=document.createElement('meta');
+                    m.name='viewport';
+                    m.setAttribute('content',TARGET);
+                    head.appendChild(m);
+                  }else{
+                    for(var i=0;i<metas.length;i++){
+                      if(metas[i].getAttribute('content')!==TARGET){
+                        metas[i].setAttribute('content',TARGET);
+                      }
+                    }
+                  }
+                }catch(e){}
+              }
+              applyVp();
+              if(!window.__hikariVpObs){
+                window.__hikariVpObs=true;
+                try{
+                  new MutationObserver(applyVp).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['content']});
+                }catch(e){}
+              }
             })();
         """.trimIndent()
 
