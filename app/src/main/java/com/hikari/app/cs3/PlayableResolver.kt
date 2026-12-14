@@ -216,16 +216,37 @@ object PlayableResolver {
 
     /** The addon's own identity, kept on the servers a link row was resolved
      *  into, so the chooser still groups and orders them by provider. */
-    private fun relabel(s: StreamSource, found: List<StreamSource>): List<StreamSource> =
-        found.map { f ->
+    private fun relabel(s: StreamSource, found: List<StreamSource>): List<StreamSource> {
+        val parentRef = s.headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+            ?: embedOriginOf(s.url)?.let { "$it/" }
+        return found.map { f ->
+            val hasRef = f.headers.keys.any { it.equals("Referer", ignoreCase = true) }
+            val mergedHeaders = if (!hasRef && !parentRef.isNullOrBlank()) {
+                LinkedHashMap(f.headers).apply {
+                    put("Referer", parentRef)
+                    embedOriginOf(parentRef)?.let { putIfAbsent("Origin", it) }
+                }
+            } else {
+                f.headers
+            }
             f.copy(
                 name = if (s.name.isBlank() || f.name.contains(s.name, ignoreCase = true)) f.name
                 else "${f.name} · ${s.name}",
+                headers = mergedHeaders,
                 provider = s.provider,
                 providerId = s.providerId,
                 providerName = s.providerName,
             )
         }
+    }
+
+    private fun embedOriginOf(url: String): String? = runCatching {
+        val u = java.net.URI(url)
+        val scheme = u.scheme ?: return@runCatching null
+        val host = u.host ?: return@runCatching null
+        val port = if (u.port > 0 && u.port != 80 && u.port != 443) ":${u.port}" else ""
+        "$scheme://$host$port"
+    }.getOrNull()
 
     suspend fun resolve(sources: List<StreamSource>): List<StreamSource> {
         if (sources.none { it.ytId != null || it.externalUrl }) return sources
@@ -261,6 +282,41 @@ object PlayableResolver {
     private suspend fun resolveOne(s: StreamSource): List<StreamSource> {
         s.ytId?.let { return YouTubePlayables.resolve(it) }
         if (!s.externalUrl || !s.url.startsWith("http")) return emptyList()
-        return FallbackResolver.resolveEmbedUrl(s.url, referer = null)
+        val ref = s.headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+            ?: embedOriginOf(s.url)?.let { "$it/" }
+        val direct = FallbackResolver.resolveEmbedUrl(s.url, referer = ref)
+        if (direct.isNotEmpty()) return direct
+        val probeHeaders = LinkedHashMap(s.headers).apply {
+            putIfAbsent("User-Agent", Http.UA)
+            if (!ref.isNullOrBlank()) {
+                putIfAbsent("Referer", ref)
+                embedOriginOf(ref)?.let { putIfAbsent("Origin", it) }
+            }
+        }
+        val probed = runCatching {
+            com.hikari.app.net.StreamProbe.resolve(s.url, probeHeaders)
+        }.getOrNull() ?: return emptyList()
+        if (probed.url.isBlank() || probed.url == s.url) return emptyList()
+        val outHeaders = LinkedHashMap(probeHeaders).apply {
+            if (!probed.referer.isNullOrBlank()) {
+                put("Referer", probed.referer)
+                embedOriginOf(probed.referer)?.let { put("Origin", it) }
+            }
+        }
+        return listOf(
+            StreamSource(
+                name = s.name.ifBlank { "Embed" },
+                url = probed.url,
+                headers = outHeaders,
+                subtitles = s.subtitles,
+                isM3u8 = probed.mime == androidx.media3.common.MimeTypes.APPLICATION_M3U8 ||
+                    probed.url.contains(".m3u8", ignoreCase = true),
+                isMpd = probed.mime == androidx.media3.common.MimeTypes.APPLICATION_MPD ||
+                    probed.url.contains(".mpd", ignoreCase = true),
+                provider = s.provider,
+                providerId = s.providerId,
+                providerName = s.providerName,
+            )
+        )
     }
 }
