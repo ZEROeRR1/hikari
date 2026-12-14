@@ -21242,6 +21242,59 @@ class PlayerActivity : ComponentActivity() {
      *  download. */
     private fun chooseQualityThenDownload(kind: DownloadKind) {
         val src = sources.getOrNull(currentIndex)
+        if (src != null && !src.isTorrent && !src.torrentStream && !src.local &&
+            StreamProbe.needsResolve(src.url, src.isTorrent, src.isM3u8, src.isMpd)
+        ) {
+            var cancelled = false
+            var resolveJob: Job? = null
+            val progress = showGlassProgress(
+                I18n.t("Extracting stream"),
+                I18n.t("Capturing video link from embed page…"),
+                cancelable = true,
+            ) {
+                cancelled = true
+                resolveJob?.cancel()
+            }
+            resolveJob = lifecycleScope.launch {
+                val baseHdrs = LinkedHashMap<String, String>().apply {
+                    putAll(withKnownHotlinkReferer(src.url, sanitizeHeaders(src.headers)))
+                    putIfAbsent("User-Agent", Http.UA)
+                }
+                val probed = withContext(Dispatchers.IO) {
+                    runCatching { withTimeoutOrNull(8_000L) { StreamProbe.resolve(src.url, baseHdrs) } }.getOrNull()
+                }
+                val resolvedSrc = if (probed != null && probed.url.isNotBlank() && probed.url != src.url) {
+                    val m3u8 = probed.mime == MimeTypes.APPLICATION_M3U8 || probed.url.contains(".m3u8", true)
+                    val mpd = probed.mime == MimeTypes.APPLICATION_MPD || probed.url.contains(".mpd", true)
+                    val mergedH = LinkedHashMap(baseHdrs).apply {
+                        if (!probed.referer.isNullOrBlank()) {
+                            put("Referer", probed.referer)
+                            originOfUrl(probed.referer)?.let { putIfAbsent("Origin", it) }
+                        }
+                    }
+                    src.copy(url = probed.url, headers = mergedH, isM3u8 = m3u8, isMpd = mpd)
+                } else {
+                    val sniffed = sniffEmbedMediaWithWebView(src.url, baseHdrs, timeoutMs = 12_000L)
+                    if (sniffed != null && sniffed.url.isNotBlank()) {
+                        src.copy(url = sniffed.url, headers = sniffed.headers, isM3u8 = sniffed.isM3u8)
+                    } else {
+                        src
+                    }
+                }
+                runCatching { progress.dismiss() }
+                if (cancelled || isFinishing || isDestroyed) return@launch
+                if (resolvedSrc !== src && currentIndex in sources.indices) {
+                    sources = sources.toMutableList().also { it[currentIndex] = resolvedSrc }
+                }
+                proceedQualityThenDownload(kind)
+            }
+            return
+        }
+        proceedQualityThenDownload(kind)
+    }
+
+    private fun proceedQualityThenDownload(kind: DownloadKind) {
+        val src = sources.getOrNull(currentIndex)
         val isHls = src != null &&
             (src.isM3u8 || src.url.substringBefore('?').lowercase().contains(".m3u8"))
         val known = availableVideoQualities()
@@ -21560,16 +21613,19 @@ class PlayerActivity : ComponentActivity() {
                         if (isM3u8 && (resp.isSuccessful || code == 206)) {
                             masterBody = runCatching { resp.peekBody(262_144L).string() }.getOrNull()
                         }
-                        // On 401/403: (1) try synthesizing Referer/Origin if none was present,
-                        // (2) otherwise retry with empty headers (handles Indian CDNs that reject mismatched headers).
+                        // On 401/403:
+                        // (1) Try self-origin Referer/Origin (whether missing OR set to a mismatched wrapper domain)
+                        // (2) Try bare request (no Referer/Origin)
                         if (code == 401 || code == 403) {
                             var recovered = false
-                            if (baseHeaders.keys.none { it.equals("Referer", ignoreCase = true) }) {
-                                val parsed = runCatching { android.net.Uri.parse(finalUrl) }.getOrNull()
-                                val scheme = parsed?.scheme?.takeIf { it.isNotBlank() } ?: "https"
-                                val host = parsed?.host?.takeIf { it.isNotBlank() }
-                                if (host != null) {
-                                    val origin = "$scheme://$host"
+                            val parsed = runCatching { android.net.Uri.parse(finalUrl) }.getOrNull()
+                            val scheme = parsed?.scheme?.takeIf { it.isNotBlank() } ?: "https"
+                            val host = parsed?.host?.takeIf { it.isNotBlank() }
+                            if (host != null) {
+                                val origin = "$scheme://$host"
+                                val curRef = baseHeaders.entries
+                                    .firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value.orEmpty()
+                                if (!curRef.startsWith(origin, ignoreCase = true)) {
                                     val synth = LinkedHashMap<String, String>(baseHeaders).apply {
                                         put("Referer", "$origin/")
                                         put("Origin", origin)
@@ -21616,49 +21672,59 @@ class PlayerActivity : ComponentActivity() {
 
                 // Resolve master.m3u8 (#EXT-X-STREAM-INF) to its best muxed child media playlist
                 // when no separate TYPE=AUDIO rendition is declared, so 1DM+ downloads cleanly.
-                val playlistText = masterBody
-                if (!dnsFailed && !htmlTrap && isM3u8 &&
-                    !playlistText.isNullOrBlank() &&
-                    playlistText.contains("#EXT-X-STREAM-INF", ignoreCase = true)
-                ) {
+                fun unwrapMasterM3u8(urlIn: String, bodyIn: String?, hdrsIn: Map<String, String>): String {
+                    var body = bodyIn
+                    if (body.isNullOrBlank()) {
+                        body = runCatching {
+                            val req = okhttp3.Request.Builder().url(urlIn)
+                            hdrsIn.forEach { (k, v) ->
+                                if (k.isNotBlank() && v.isNotBlank()) req.header(k, v)
+                            }
+                            followClient.newCall(req.build()).execute().use { r ->
+                                if (r.isSuccessful || r.code == 206) r.peekBody(262_144L).string() else null
+                            }
+                        }.getOrNull()
+                    }
+                    val playlistText = body ?: return urlIn
+                    if (!playlistText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) return urlIn
                     val hasSeparateAudio = Regex(
                         "(?i)#EXT-X-MEDIA:[^\\r\\n]*TYPE=AUDIO[^\\r\\n]*URI=\"[^\"]+\""
                     ).containsMatchIn(playlistText)
-                    if (!hasSeparateAudio) {
-                        val pLines = playlistText.lines()
-                        var bestBw = -1L
-                        var bestUri: String? = null
-                        var i = 0
-                        while (i < pLines.size) {
-                            val line = pLines[i].trim()
-                            if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
-                                val bw = Regex("(?i)BANDWIDTH=(\\d+)")
-                                    .find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
-                                var j = i + 1
-                                while (j < pLines.size) {
-                                    val candidate = pLines[j].trim()
-                                    if (candidate.isNotEmpty() && !candidate.startsWith("#")) {
-                                        if (bw >= bestBw) {
-                                            bestBw = bw
-                                            bestUri = candidate
-                                        }
-                                        i = j
-                                        break
+                    if (hasSeparateAudio) return urlIn
+
+                    val pLines = playlistText.lines()
+                    var bestBw = -1L
+                    var bestUri: String? = null
+                    var i = 0
+                    while (i < pLines.size) {
+                        val line = pLines[i].trim()
+                        if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                            val bw = Regex("(?i)BANDWIDTH=(\\d+)")
+                                .find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                            var j = i + 1
+                            while (j < pLines.size) {
+                                val candidate = pLines[j].trim()
+                                if (candidate.isNotEmpty() && !candidate.startsWith("#")) {
+                                    if (bw >= bestBw) {
+                                        bestBw = bw
+                                        bestUri = candidate
                                     }
-                                    j++
+                                    i = j
+                                    break
                                 }
-                            }
-                            i++
-                        }
-                        if (!bestUri.isNullOrBlank()) {
-                            val resolvedVariant = runCatching {
-                                java.net.URI(finalUrl).resolve(bestUri).toString()
-                            }.getOrNull()
-                            if (!resolvedVariant.isNullOrBlank()) {
-                                finalUrl = resolvedVariant
+                                j++
                             }
                         }
+                        i++
                     }
+                    if (bestUri.isNullOrBlank()) return urlIn
+                    return runCatching {
+                        java.net.URI(urlIn).resolve(bestUri).toString()
+                    }.getOrNull()?.takeIf { it.isNotBlank() } ?: urlIn
+                }
+
+                if (!dnsFailed && !htmlTrap && isM3u8) {
+                    finalUrl = unwrapMasterM3u8(finalUrl, masterBody, chosenHeaders)
                 }
 
                 // For non-HLS direct files with Referer/Origin, check if CDN accepts clean headers
@@ -21687,7 +21753,7 @@ class PlayerActivity : ComponentActivity() {
 
                 if (htmlTrap && !dnsFailed) {
                     val probed = runCatching {
-                        withTimeoutOrNull(10_000L) {
+                        withTimeoutOrNull(8_000L) {
                             StreamProbe.resolve(finalUrl, chosenHeaders)
                         }
                     }.getOrNull()
@@ -21697,6 +21763,7 @@ class PlayerActivity : ComponentActivity() {
                         if (!probed.referer.isNullOrBlank()) {
                             chosenHeaders = LinkedHashMap<String, String>(chosenHeaders).apply {
                                 put("Referer", probed.referer)
+                                originOfUrl(probed.referer)?.let { putIfAbsent("Origin", it) }
                             }
                         }
                         htmlTrap = false
@@ -21710,10 +21777,309 @@ class PlayerActivity : ComponentActivity() {
                 ExternalPrep(updatedSrc, chosenHeaders, contentType, dnsFailed, htmlTrap)
             }
 
-            if (!prep.dnsFailed && !prep.htmlTrap) {
-                com.hikari.app.data.ServerRanker.recordSuccess(rawSrc.providerId, rawSrc.name, prep.src.url, startupMs = 1_500L, weight = 0.85f)
+            var finalSrc = prep.src
+            var finalHdrs = prep.headers
+            var finalHtmlTrap = prep.htmlTrap
+
+            // JS-rendered embed pages (e.g. modiplay.xyz, vidbolt.xyz, vidsrc) return an HTML shell
+            // to OkHttp and load the .m3u8/.mp4 via JavaScript. Sniff the stream inside an offscreen
+            // WebView (like 1DM's browser capture) before launching 1DM+.
+            if (!prep.dnsFailed && finalHtmlTrap && !isFinishing && !isDestroyed) {
+                var sniffCancelled = false
+                var sniffJob: Job? = null
+                val progress = showGlassProgress(
+                    I18n.t("Extracting stream"),
+                    I18n.t("Capturing video link from embed page…"),
+                    cancelable = true,
+                ) {
+                    sniffCancelled = true
+                    sniffJob?.cancel()
+                }
+                val sniffed = try {
+                    coroutineScope {
+                        val j = async {
+                            sniffEmbedMediaWithWebView(finalSrc.url, finalHdrs, timeoutMs = 12_000L)
+                        }
+                        sniffJob = j
+                        j.await()
+                    }
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    runCatching { progress.dismiss() }
+                }
+                if (sniffCancelled) return@launch
+                if (sniffed != null && sniffed.url.isNotBlank()) {
+                    var resolvedSniffUrl = sniffed.url
+                    if (sniffed.isM3u8) {
+                        resolvedSniffUrl = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val req = okhttp3.Request.Builder().url(sniffed.url)
+                                sniffed.headers.forEach { (k, v) ->
+                                    if (k.isNotBlank() && v.isNotBlank()) req.header(k, v)
+                                }
+                                PlayerHttp.client.newCall(req.build()).execute().use { r ->
+                                    val txt = if (r.isSuccessful || r.code == 206) r.peekBody(262_144L).string() else null
+                                    if (!txt.isNullOrBlank() &&
+                                        txt.contains("#EXT-X-STREAM-INF", ignoreCase = true) &&
+                                        !Regex("(?i)#EXT-X-MEDIA:[^\\r\\n]*TYPE=AUDIO[^\\r\\n]*URI=\"[^\"]+\"").containsMatchIn(txt)
+                                    ) {
+                                        val pLines = txt.lines()
+                                        var bestBw = -1L
+                                        var bestUri: String? = null
+                                        var idx = 0
+                                        while (idx < pLines.size) {
+                                            val ln = pLines[idx].trim()
+                                            if (ln.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                                                val bw = Regex("(?i)BANDWIDTH=(\\d+)").find(ln)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                                                var j = idx + 1
+                                                while (j < pLines.size) {
+                                                    val cand = pLines[j].trim()
+                                                    if (cand.isNotEmpty() && !cand.startsWith("#")) {
+                                                        if (bw >= bestBw) { bestBw = bw; bestUri = cand }
+                                                        idx = j
+                                                        break
+                                                    }
+                                                    j++
+                                                }
+                                            }
+                                            idx++
+                                        }
+                                        if (!bestUri.isNullOrBlank()) {
+                                            java.net.URI(sniffed.url).resolve(bestUri).toString()
+                                        } else sniffed.url
+                                    } else sniffed.url
+                                }
+                            }.getOrDefault(sniffed.url)
+                        }
+                    }
+                    finalSrc = finalSrc.copy(url = resolvedSniffUrl, isM3u8 = sniffed.isM3u8)
+                    finalHdrs = sniffed.headers
+                    finalHtmlTrap = false
+                }
             }
-            launchExternalManagerWithHeaders(prep.src, prep.headers)
+
+            if (!prep.dnsFailed && !finalHtmlTrap) {
+                com.hikari.app.data.ServerRanker.recordSuccess(rawSrc.providerId, rawSrc.name, finalSrc.url, startupMs = 1_500L, weight = 0.85f)
+            }
+            launchExternalManagerWithHeaders(finalSrc, finalHdrs)
+        }
+    }
+
+    private class SniffedEmbedStream(
+        val url: String,
+        val isM3u8: Boolean,
+        val headers: Map<String, String>,
+    )
+
+    private fun originOfUrl(url: String): String? = runCatching {
+        val u = java.net.URI(url)
+        val scheme = u.scheme ?: return@runCatching null
+        val host = u.host ?: return@runCatching null
+        val port = if (u.port > 0 && u.port != 80 && u.port != 443) ":${u.port}" else ""
+        "$scheme://$host$port"
+    }.getOrNull()
+
+    /**
+     * Renders a JS-driven embed page (e.g. modiplay.xyz, vidbolt.xyz, vidsrc) in a temporary
+     * offscreen WebView and intercepts the network requests (just like 1DM's browser sniffer)
+     * to capture the real .m3u8 / .mp4 stream URL and its exact Referer/Origin/Cookie headers
+     * before transferring to 1DM+ or the built-in downloader.
+     */
+    @android.annotation.SuppressLint("SetJavaScriptEnabled")
+    private suspend fun sniffEmbedMediaWithWebView(
+        embedUrl: String,
+        baseHeaders: Map<String, String>,
+        timeoutMs: Long = 12_000L,
+    ): SniffedEmbedStream? = withContext(Dispatchers.Main) {
+        if (isFinishing || isDestroyed) return@withContext null
+        val root = window?.decorView as? ViewGroup ?: return@withContext null
+        val deferred = kotlinx.coroutines.CompletableDeferred<SniffedEmbedStream?>()
+        val handler = Handler(Looper.getMainLooper())
+        var bestScore = 0
+        var bestCandidate: SniffedEmbedStream? = null
+        var settleTask: Runnable? = null
+        var webView: android.webkit.WebView? = null
+
+        val embedOrigin = originOfUrl(embedUrl)
+        val initReferer = baseHeaders.entries
+            .firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+            ?: embedOrigin?.let { "$it/" }
+
+        fun scoreMediaUrl(rawUrl: String): Pair<Int, Boolean>? {
+            if (!rawUrl.startsWith("http://", true) && !rawUrl.startsWith("https://", true)) return null
+            if (rawUrl == embedUrl) return null
+            val lower = rawUrl.lowercase()
+            val path = lower.substringBefore('?').substringBefore('#')
+            val fileName = path.substringAfterLast('/')
+
+            // Ignore static assets, subtitles, and ad/analytics domains
+            if (path.endsWith(".js") || path.endsWith(".css") || path.endsWith(".png") ||
+                path.endsWith(".jpg") || path.endsWith(".jpeg") || path.endsWith(".webp") ||
+                path.endsWith(".gif") || path.endsWith(".svg") || path.endsWith(".ico") ||
+                path.endsWith(".woff") || path.endsWith(".woff2") || path.endsWith(".vtt") ||
+                path.endsWith(".srt") || path.endsWith(".ts") || path.endsWith(".m4s") ||
+                path.endsWith(".aac") ||
+                "doubleclick" in lower || "googlesyndication" in lower ||
+                "google-analytics" in lower || "googletagmanager" in lower ||
+                "cloudflareinsights" in lower || "yandex" in lower ||
+                "facebook" in lower || "clarity.ms" in lower || "histats" in lower
+            ) return null
+
+            // Ignore individual HLS segment chunks (e.g. seg-1-s540p-v1.mp4) so the parent .m3u8 wins
+            if (fileName.startsWith("seg-") || fileName.startsWith("seg_") ||
+                fileName.startsWith("chunk-") || fileName.startsWith("frag-") ||
+                fileName.startsWith("init-")
+            ) return null
+
+            return when {
+                path.endsWith(".m3u8") || ".m3u8" in lower ||
+                    "/master/" in path || "/playlist/" in path -> 100 to true
+                path.endsWith(".mpd") || ".mpd" in lower -> 90 to false
+                path.endsWith(".mp4") || path.endsWith(".mkv") ||
+                    path.endsWith(".webm") || path.endsWith(".mov") -> 80 to false
+                else -> null
+            }
+        }
+
+        fun recordCandidate(
+            mediaUrl: String,
+            reqHeaders: Map<String, String>,
+            effectiveUa: String,
+        ) {
+            val scored = scoreMediaUrl(mediaUrl) ?: return
+            val (score, isHls) = scored
+            if (score < bestScore) return
+
+            val merged = LinkedHashMap<String, String>()
+            val ref = reqHeaders.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+                ?.takeIf { it.isNotBlank() }
+                ?: embedUrl
+            merged["Referer"] = ref
+            val orig = reqHeaders.entries.firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value
+                ?.takeIf { it.isNotBlank() }
+                ?: originOfUrl(ref)
+                ?: embedOrigin
+            if (!orig.isNullOrBlank()) merged["Origin"] = orig
+
+            val ua = reqHeaders.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+                ?.takeIf { it.isNotBlank() }
+                ?: effectiveUa
+            if (ua.isNotBlank()) merged["User-Agent"] = ua
+
+            val cookieParts = LinkedHashSet<String>()
+            reqHeaders.entries.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value
+                ?.split(';')?.map { it.trim() }?.filter { it.isNotEmpty() }?.let { cookieParts.addAll(it) }
+            runCatching {
+                val cm = android.webkit.CookieManager.getInstance()
+                cm.getCookie(mediaUrl)?.split(';')?.map { it.trim() }?.filter { it.isNotEmpty() }
+                    ?.let { cookieParts.addAll(it) }
+                cm.getCookie(embedUrl)?.split(';')?.map { it.trim() }?.filter { it.isNotEmpty() }
+                    ?.let { cookieParts.addAll(it) }
+            }
+            if (cookieParts.isNotEmpty()) {
+                merged["Cookie"] = cookieParts.distinctBy { it.substringBefore('=') }.joinToString("; ")
+            }
+
+            bestScore = score
+            bestCandidate = SniffedEmbedStream(mediaUrl, isHls, merged)
+
+            settleTask?.let { handler.removeCallbacks(it) }
+            val task = Runnable {
+                if (!deferred.isCompleted) deferred.complete(bestCandidate)
+            }
+            settleTask = task
+            handler.postDelayed(task, 450L)
+        }
+
+        try {
+            val wv = android.webkit.WebView(this)
+            webView = wv
+            val rawUa = baseHeaders.entries
+                .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+                ?.takeIf { it.isNotBlank() }
+                ?: wv.settings.userAgentString.orEmpty()
+            val cleanUa = rawUa.replace("; wv", "").replace("wv)", ")").ifBlank { Http.UA }
+
+            wv.alpha = 0.01f
+            wv.isFocusable = false
+            wv.isClickable = false
+            wv.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                mediaPlaybackRequiresUserGesture = false
+                mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                userAgentString = cleanUa
+            }
+            runCatching {
+                val cm = android.webkit.CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                cm.setAcceptThirdPartyCookies(wv, true)
+            }
+
+            wv.webChromeClient = object : android.webkit.WebChromeClient() {
+                override fun onConsoleMessage(consoleMessage: android.webkit.ConsoleMessage?): Boolean = true
+            }
+
+            wv.webViewClient = object : android.webkit.WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: android.webkit.WebView?,
+                    request: android.webkit.WebResourceRequest?,
+                ): android.webkit.WebResourceResponse? {
+                    val reqUrl = request?.url?.toString().orEmpty()
+                    val hdrs = request?.requestHeaders.orEmpty()
+                    if (reqUrl.isNotBlank()) {
+                        handler.post { recordCandidate(reqUrl, hdrs, cleanUa) }
+                    }
+                    return super.shouldInterceptRequest(view, request)
+                }
+
+                override fun onPageFinished(view: android.webkit.WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    val triggerJs = """
+                        (function() {
+                            try {
+                                var v = document.querySelector('video');
+                                if (v) {
+                                    v.muted = true;
+                                    if (v.paused) { var p = v.play(); if (p && p.catch) p.catch(function(){}); }
+                                }
+                                var btns = document.querySelectorAll('button, [role="button"], .play, [class*="play"], [id*="play"]');
+                                for (var i = 0; i < btns.length && i < 6; i++) {
+                                    try { btns[i].click(); } catch(e) {}
+                                }
+                            } catch(e) {}
+                        })();
+                    """.trimIndent()
+                    handler.postDelayed({ runCatching { view?.evaluateJavascript(triggerJs, null) } }, 400L)
+                    handler.postDelayed({ runCatching { view?.evaluateJavascript(triggerJs, null) } }, 1_500L)
+                    handler.postDelayed({ runCatching { view?.evaluateJavascript(triggerJs, null) } }, 3_000L)
+                }
+            }
+
+            root.addView(wv, FrameLayout.LayoutParams(2, 2))
+            val loadHeaders = LinkedHashMap<String, String>()
+            if (!initReferer.isNullOrBlank()) loadHeaders["Referer"] = initReferer
+            if (loadHeaders.isNotEmpty()) {
+                wv.loadUrl(embedUrl, loadHeaders)
+            } else {
+                wv.loadUrl(embedUrl)
+            }
+
+            withTimeoutOrNull(timeoutMs) { deferred.await() } ?: bestCandidate
+        } catch (_: Throwable) {
+            bestCandidate
+        } finally {
+            settleTask?.let { handler.removeCallbacks(it) }
+            webView?.let { wv ->
+                runCatching { wv.stopLoading() }
+                runCatching { wv.loadUrl("about:blank") }
+                runCatching { root.removeView(wv) }
+                runCatching { wv.destroy() }
+            }
         }
     }
 
