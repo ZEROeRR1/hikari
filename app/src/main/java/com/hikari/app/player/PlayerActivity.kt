@@ -872,7 +872,7 @@ class PlayerActivity : ComponentActivity() {
     /** Deletes a played Telegram file's local bytes (see [Td.forgetPlayedFile]). */
     private fun releaseTelegramFile(url: String) {
         if (!url.startsWith("hikari-td:")) return
-        val id = Regex("[?&]id=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: return
+        val id = RE_TD_ID.find(url)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: return
         runCatching { com.hikari.app.telegram.Td.forgetPlayedFile(id) }
     }
 
@@ -1159,7 +1159,7 @@ class PlayerActivity : ComponentActivity() {
      *  "Response code: 500" in the cause chain, which [onPlayerError] already
      *  stringifies into its details blob. */
     private fun httpStatusOf(details: String): Int? =
-        Regex("Response code: (\\d{3})").find(details)?.groupValues?.get(1)?.toIntOrNull()
+        RE_HTTP_STATUS.find(details)?.groupValues?.get(1)?.toIntOrNull()
 
     /** How many times [refreshSources] has already asked for fresh sources —
      *  bounded so a genuinely dead video fails instead of looping forever. */
@@ -3777,8 +3777,6 @@ class PlayerActivity : ComponentActivity() {
                         }
                     }
                 }
-                val warmedUrls = HashSet<String>()
-                var sessionWarmedCount = 0
                 StreamsLive.flow(liveId).collect { incoming ->
                     if (incoming.isEmpty()) return@collect
                     val have = sources.map { it.identityKey() }.toHashSet()
@@ -3925,10 +3923,10 @@ class PlayerActivity : ComponentActivity() {
         val h = DefaultPlayback.heightOfName(s.name, s.details)
         if (h > 0) return h
         val txt = s.name + " " + s.details + " " + s.url
-        if (Regex("(?i)\\b(4k|uhd|2160p?)\\b").containsMatchIn(txt)) return 2160
-        if (Regex("(?i)\\b(854x480|480p?)\\b").containsMatchIn(txt)) return 480
-        if (Regex("(?i)\\b(640x360|360p?)\\b").containsMatchIn(txt)) return 360
-        val m = Regex("(?i)\\b(240|360|480|720|1080|1440|2160)\\s*p\\b").find(txt)
+        if (RE_HEIGHT_4K.containsMatchIn(txt)) return 2160
+        if (RE_HEIGHT_480.containsMatchIn(txt)) return 480
+        if (RE_HEIGHT_360.containsMatchIn(txt)) return 360
+        val m = RE_HEIGHT_P.find(txt)
         return m?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
     }
 
@@ -7595,9 +7593,6 @@ class PlayerActivity : ComponentActivity() {
                 includeFontPadding = false
                 setTypeface(typeface, Typeface.BOLD)
                 setTextColor(if (selected) 0xFFFFFFFF.toInt() else 0xFFDCE3EE.toInt())
-                // Readable on any art: a soft dark halo behind the glyphs,
-                // invisible on dark scenes, saving light ones.
-                setShadowLayer(6f, 0f, 2f, 0xCC000000.toInt())
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
             })
@@ -7610,7 +7605,6 @@ class PlayerActivity : ComponentActivity() {
                     dpText(metaSp)
                     includeFontPadding = false
                     setTextColor(0xFF98A3B5.toInt())
-                    setShadowLayer(6f, 0f, 2f, 0xCC000000.toInt())
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
                 }, LinearLayout.LayoutParams(
@@ -7685,7 +7679,6 @@ class PlayerActivity : ComponentActivity() {
                     includeFontPadding = false
                     setTypeface(typeface, Typeface.BOLD)
                     setTextColor(0xFF98A3B5.toInt())
-                    setShadowLayer(6f, 0f, 2f, 0xCC000000.toInt())
                     // Full detail, never cut: audio tracks, quality, size —
                     // the row grows to fit however much the server reports.
                     maxLines = 10
@@ -7704,7 +7697,6 @@ class PlayerActivity : ComponentActivity() {
             isSingleLine = true
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(withAlpha(accentMidColor, 0.95f))
-            setShadowLayer(6f, 0f, 2f, 0xCC000000.toInt())
         }, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply {
@@ -10365,7 +10357,6 @@ class PlayerActivity : ComponentActivity() {
                 // Bold so the label reads on light artwork too (with the halo
                 // below); re-measured after, so the pill box follows the glyphs.
                 setTypeface(typeface, Typeface.BOLD)
-                setShadowLayer(4f, 0f, 2f, 0xAA000000.toInt())
                 dpText(if (tvMenu) 13f else 10.5f)
             }
             val textW = ceil(tv.paint.measureText(label)).toInt()
@@ -10993,6 +10984,7 @@ class PlayerActivity : ComponentActivity() {
         var lastChooserPaintMs = 0L
         var chooserTrailingQueued = false
         val requestPaint: () -> Unit = {
+            if (!isFinishing && !isDestroyed && dialog.isShowing) {
             val now = android.os.SystemClock.uptimeMillis()
             // A blank screen never waits for the coalescer: rows are already
             // children (the user is looking at an empty box over found
@@ -11033,14 +11025,13 @@ class PlayerActivity : ComponentActivity() {
                 lastChooserPaintMs = now
                 paintChooser()
             }
+            }
         }
         val watcher: () -> Unit = { requestPaint() }
         sourcesWatchers.add(watcher)
         var hintTicker: Job? = null
-        var artLoopJob: Job? = null
         dialog.setOnDismissListener {
             hintTicker?.cancel()
-            artLoopJob?.cancel()
             sourcesWatchers.remove(watcher)
             chooserScrollListener?.let { runCatching { verticalScrollerOf(list)?.viewTreeObserver?.removeOnScrollChangedListener(it) } }
             chooserScrollListener = null
@@ -11163,8 +11154,7 @@ class PlayerActivity : ComponentActivity() {
                 isSingleLine = true
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(0xFFFFFFFF.toInt())
-                setShadowLayer(6f, 0f, 2f, 0xCC000000.toInt())
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             }, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -11181,8 +11171,7 @@ class PlayerActivity : ComponentActivity() {
                 maxWidth = (resources.displayMetrics.widthPixels * 0.92f).toInt()
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 setTextColor(0xFFFFFFFF.toInt())
-                setShadowLayer(6f, 0f, 2f, 0xCC000000.toInt())
-                background = GradientDrawable(
+                    background = GradientDrawable(
                     GradientDrawable.Orientation.LEFT_RIGHT,
                     intArrayOf(withAlpha(accentStartColor, 0.55f), withAlpha(accentEndColor, 0.6f))
                 ).apply { cornerRadius = 999f }
@@ -11205,7 +11194,6 @@ class PlayerActivity : ComponentActivity() {
             dpText(10f)
             includeFontPadding = false
             setTextColor(0xFFD5DCE8.toInt())
-            setShadowLayer(6f, 0f, 2f, 0xCC000000.toInt())
         }
         foundRow.addView(foundLine, LinearLayout.LayoutParams(
             0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
@@ -11293,6 +11281,8 @@ class PlayerActivity : ComponentActivity() {
             ghostPanel = true,
             centered = verticalSheet,
         )
+        dialog.window?.setBackgroundDrawable(ColorDrawable(android.graphics.Color.BLACK))
+        dialog.window?.decorView?.setBackgroundColor(android.graphics.Color.BLACK)
         // The dialog is on screen from here: converge the list on the live
         // session one more time, on the window's own message queue. The open
         // path above rebuilt while the views were still unattached, and any
@@ -11469,10 +11459,9 @@ class PlayerActivity : ComponentActivity() {
                             liveSessionId?.let { runCatching { StreamsLive.requestRefresh(it) } }
                         }
                     }
-                    // 1.5s, not every tick: the tally line remeasures the whole
-                    // panel on every change, and at 600ms that remeasure never
-                    // stopped during a live search. Still live — tallies move
-                    // on this cadence — but no longer a layout storm.
+                    // Once search has finished and rows are rendered, stop waking up the UI thread;
+                    // late server arrivals still repaint via sourcesWatchers -> requestPaint().
+                    if (!searchingNow && sources.isNotEmpty() && list.childCount > 0) break
                     delay(1500)
                 }
             }
@@ -11723,6 +11712,7 @@ class PlayerActivity : ComponentActivity() {
             episodeLabel = epLabel,
             mainTitle = mainTitle,
             subTitle = subTitle,
+            artModel = null,
             isTv = playerTvRemote(),
             loadImage = { _, _ -> },
             focusRing = { tvFocusRing() },
@@ -11784,8 +11774,9 @@ class PlayerActivity : ComponentActivity() {
             page.root,
             ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
+        page.root.setBackgroundColor(android.graphics.Color.BLACK)
         dialog.window?.let { w ->
-            w.setBackgroundDrawable(ColorDrawable(0xFF0C0C0C.toInt()))
+            w.setBackgroundDrawable(ColorDrawable(android.graphics.Color.BLACK))
             w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             if (Build.VERSION.SDK_INT >= 28) {
                 val lp = w.attributes
@@ -11807,17 +11798,30 @@ class PlayerActivity : ComponentActivity() {
         refresh()
         page.requestInitialFocus()
 
-        // Live status loop: "Fetching…" tags, the empty note, and the same single
-        // automatic re-ask the classic page does when a search goes quiet and empty.
+        // Live status loop: only repaints when state changes, and stops once search settles.
         ticker = lifecycleScope.launch {
             var autoRetried = false
-            while (dialog.isShowing) {
+            var lastCount = -1
+            var lastSearching: Boolean? = null
+            var lastNote: String? = null
+            var lastRunningSig = -1
+            while (dialog.isShowing && !isFinishing && !isDestroyed) {
                 syncFromSession()
                 if (sources.isNotEmpty() && chooserEmptyNote != null) chooserEmptyNote = null
-                refresh()
                 val tally = ContentRepository.crossTally
-                val searchingNow = tally.running.size + tally.primaryRunning.size > 0 ||
-                    ContentRepository.unfinishedSearchCount() > 0
+                val runningSig = tally.running.size * 31 + tally.primaryRunning.size
+                val searchingNow = runningSig > 0 || ContentRepository.unfinishedSearchCount() > 0
+                if (sources.size != lastCount ||
+                    searchingNow != lastSearching ||
+                    chooserEmptyNote != lastNote ||
+                    (searchingNow && runningSig != lastRunningSig)
+                ) {
+                    lastCount = sources.size
+                    lastSearching = searchingNow
+                    lastNote = chooserEmptyNote
+                    lastRunningSig = runningSig
+                    refresh()
+                }
                 val sessionSize = liveSessionId?.let {
                     runCatching { StreamsLive.flow(it).value.size }.getOrDefault(0)
                 } ?: 0
@@ -11830,6 +11834,7 @@ class PlayerActivity : ComponentActivity() {
                         liveSessionId?.let { runCatching { StreamsLive.requestRefresh(it) } }
                     }
                 }
+                if (!searchingNow && (sources.isNotEmpty() || autoRetried)) break
                 delay(1000)
             }
         }
@@ -11955,7 +11960,7 @@ class PlayerActivity : ComponentActivity() {
 
     /** A reason can come straight from a plugin's exception text — collapse it
      *  onto one line so the two-line hint above the panel cannot be blown up. */
-    private fun oneLine(s: String): String = s.replace(Regex("\\s+"), " ").trim()
+    private fun oneLine(s: String): String = s.replace(RE_WHITESPACE, " ").trim()
 
     private fun showQualityDialog() {
         val p = player ?: return
@@ -14584,9 +14589,8 @@ class PlayerActivity : ComponentActivity() {
      *  "Hindi" — or a server named "TamilBlasters · Server 1" — never reads as
      *  an audio variant. */
     private fun audioTagOf(name: String): String? {
-        Regex("""[\(\[]([^\)\]]*?(?:audio|dub|sub)[^\)\]]*?)[\)\]]""", RegexOption.IGNORE_CASE)
-            .find(name)?.let { return it.groupValues[1].trim() }
-        val tokens = name.split(Regex("[\\s\u00B7|\\-_/]+")).filter { it.isNotBlank() }
+        RE_AUDIO_BRACKET.find(name)?.let { return it.groupValues[1].trim() }
+        val tokens = name.split(RE_AUDIO_TOKEN_SPLIT).filter { it.isNotBlank() }
         for (i in tokens.indices.reversed()) {
             val token = tokens[i].trim(',', ':', '.')
             val low = token.lowercase()
@@ -14604,9 +14608,9 @@ class PlayerActivity : ComponentActivity() {
         val at = name.indexOf(tag, ignoreCase = true)
         val stripped = if (at >= 0) name.removeRange(at, at + tag.length) else name
         return stripped
-            .replace(Regex("""[\(\)\[\]]"""), " ")
-            .replace(Regex("(?i)\\b\\d{3,4}p\\b"), " ")
-            .replace(Regex("\\s+"), " ")
+            .replace(RE_PARENS_BRACKETS, " ")
+            .replace(RE_RES_P, " ")
+            .replace(RE_WHITESPACE, " ")
             .trim()
             .lowercase()
     }
@@ -15623,7 +15627,7 @@ class PlayerActivity : ComponentActivity() {
             if (best != null) want = best.value.id ?: best.index
         }
         if (want == null || want == 0) return playableUrl
-        val idxRe = Regex("[?&]index=\\d+")
+        val idxRe = RE_INDEX_PARAM
         val out = if (idxRe.containsMatchIn(playableUrl)) {
             playableUrl.replace(idxRe) { m -> "${m.value[0]}index=$want" }
         } else {
@@ -15990,7 +15994,7 @@ class PlayerActivity : ComponentActivity() {
     private fun normalizeDownloadableUrl(url: String): String {
         val trimmed = url.trim()
         // Pixeldrain share link -> direct file stream endpoint
-        val pd = Regex("(?i)^https?://(pixeldrain\\.(?:com|dev|net))/u/([A-Za-z0-9_-]+)").find(trimmed)
+        val pd = RE_PIXELDRAIN_URL.find(trimmed)
         if (pd != null) {
             val host = pd.groupValues[1]
             val id = pd.groupValues[2]
@@ -17191,11 +17195,11 @@ class PlayerActivity : ComponentActivity() {
      */
     private fun liveChannelKey(name: String): String {
         var s = name.lowercase()
-        s = s.replace(Regex("\\[[^\\]]*\\]"), " ")
-        s = s.replace(Regex("\\([^\\)]*\\)"), " ")
-        s = s.replace(Regex("\\b(uhd|fhd|hd|hq|hdtc|hdcam|cam|sd|4k|8k|live|tv|channel|plus|\\+|1080p|720p|480p|2160p)\\b"), " ")
-        s = s.replace(Regex("[^a-z0-9]+"), " ")
-        return s.trim().replace(Regex("\\s+"), " ")
+        s = s.replace(RE_SQUARE_BRACKETS, " ")
+        s = s.replace(RE_ROUND_BRACKETS, " ")
+        s = s.replace(RE_CHANNEL_TAGS, " ")
+        s = s.replace(RE_NON_ALNUM, " ")
+        return s.trim().replace(RE_WHITESPACE, " ")
     }
 
     /**
@@ -22132,20 +22136,40 @@ class PlayerActivity : ComponentActivity() {
         if (::aiDub.isInitialized) aiDub.release()
         hardSubDub?.release()
         hardSubDub = null
-        watchdogTask?.let { bufferingWatchdog.removeCallbacks(it) }
+        torrentJob?.cancel()
+        torrentJob = null
+        sourcesWatchers.clear()
+        rebuildHandler.removeCallbacksAndMessages(null)
+        speedHandler.removeCallbacksAndMessages(null)
+        saveHandler.removeCallbacksAndMessages(null)
+        hudHandler.removeCallbacksAndMessages(null)
+        unlockHandler.removeCallbacksAndMessages(null)
+        codecHandler.removeCallbacksAndMessages(null)
+        statsHandler.removeCallbacksAndMessages(null)
+        bufferingWatchdog.removeCallbacksAndMessages(null)
         watchdogTask = null
-        liveReconnectTask?.let { bufferingWatchdog.removeCallbacks(it) }
         liveReconnectTask = null
-        sweepReleaseTask?.let { bufferingWatchdog.removeCallbacks(it) }
         sweepReleaseTask = null
-        firstFrameTask?.let { bufferingWatchdog.removeCallbacks(it) }
         firstFrameTask = null
+        pipDismissCheck = null
+        previewTask = null
+        dualSyncTask = null
+        serverChooserDialog?.let { runCatching { it.dismiss() } }
+        serverChooserDialog = null
+        subsDialog?.let { runCatching { it.dismiss() } }
+        subsDialog = null
+        aiDubSheet?.let { runCatching { it.dismiss() } }
+        aiDubSheet = null
         torrentDialog?.let { runCatching { it.dismiss() } }
         torrentDialog = null
         probeDialog?.let { runCatching { it.dismiss() } }
         probeDialog = null
+        subtitleRawCache.clear()
+        playerView?.player = null
         player?.let { p ->
             p.removeListener(listener)
+            p.removeListener(aiDubListener)
+            p.removeListener(dubCueListener)
             p.removeAnalyticsListener(dropWatcher)
             p.release()
         }
@@ -22299,6 +22323,25 @@ class PlayerActivity : ComponentActivity() {
             "udp://tracker-udp.gbitt.info:80/announce",
             "http://tracker.gbitt.info:80/announce",
         )
+
+        // Pre-compiled Regex patterns (avoid Pattern.compile() allocations on UI/hot paths)
+        private val RE_TD_ID = Regex("[?&]id=(\\d+)")
+        private val RE_HTTP_STATUS = Regex("Response code: (\\d{3})")
+        private val RE_HEIGHT_4K = Regex("(?i)\\b(4k|uhd|2160p?)\\b")
+        private val RE_HEIGHT_480 = Regex("(?i)\\b(854x480|480p?)\\b")
+        private val RE_HEIGHT_360 = Regex("(?i)\\b(640x360|360p?)\\b")
+        private val RE_HEIGHT_P = Regex("(?i)\\b(240|360|480|720|1080|1440|2160)\\s*p\\b")
+        private val RE_WHITESPACE = Regex("\\s+")
+        private val RE_AUDIO_BRACKET = Regex("""[\(\[]([^\)\]]*?(?:audio|dub|sub)[^\)\]]*?)[\)\]]""", RegexOption.IGNORE_CASE)
+        private val RE_AUDIO_TOKEN_SPLIT = Regex("[\\s\u00B7|\\-_/]+")
+        private val RE_PARENS_BRACKETS = Regex("""[\(\)\[\]]""")
+        private val RE_RES_P = Regex("(?i)\\b\\d{3,4}p\\b")
+        private val RE_INDEX_PARAM = Regex("[?&]index=\\d+")
+        private val RE_PIXELDRAIN_URL = Regex("(?i)^https?://(pixeldrain\\.(?:com|dev|net))/u/([A-Za-z0-9_-]+)")
+        private val RE_SQUARE_BRACKETS = Regex("\\[[^\\]]*\\]")
+        private val RE_ROUND_BRACKETS = Regex("\\([^\\)]*\\)")
+        private val RE_CHANNEL_TAGS = Regex("\\b(uhd|fhd|hd|hq|hdtc|hdcam|cam|sd|4k|8k|live|tv|channel|plus|\\+|1080p|720p|480p|2160p)\\b")
+        private val RE_NON_ALNUM = Regex("[^a-z0-9]+")
     }
 }
 
