@@ -578,17 +578,31 @@ object DownloadEngine {
             .takeIf { it.length in 1..4 && it.all { c -> c.isLetterOrDigit() } }
             ?: "mp4"
         val file = File(workDir, "video.$ext")
+        val host = runCatching { java.net.URI(task.url).host?.lowercase() ?: "?" }.getOrDefault("?")
+        val isVidlinkCdn = host.endsWith("hakunaymatata.com") ||
+            task.sourceName.contains("vidlink", ignoreCase = true)
+        val effDirectHeaders = if (host.endsWith("hakunaymatata.com")) {
+            LinkedHashMap(headers).apply {
+                putIfAbsent("Referer", "https://vidlink.pro/")
+                putIfAbsent("Origin", "https://vidlink.pro")
+            }
+        } else {
+            headers
+        }
         val single = suspend {
             downloadToFile(
-                task.url, headers, ua, file, null, resume = true,
+                task.url, effDirectHeaders, ua, file, null, resume = true,
                 onBytes = { done, total -> reporter.video(done, total, 0L, 0L) },
                 isCancelled = isCancelled,
             )
             file
         }
+        if (isVidlinkCdn) {
+            Logs.log("Download", "single-conn $host (Vidlink/CDN rate-limit guard)")
+            return single()
+        }
         val total = runCatching { probeLength(task.url, headers, ua) }.getOrDefault(-1L)
         if (total <= 0L) return single()
-        val host = runCatching { java.net.URI(task.url).host ?: "?" }.getOrDefault("?")
         var parts = (hostParts[host] ?: MULTI_START_PARTS)
             .coerceAtMost(maxOf(1, (total / PART_MIN_BYTES).toInt()))
         if (parts <= 1) return single()
@@ -616,7 +630,7 @@ object DownloadEngine {
                 }
                 Logs.log("Download", "multi throttled $host x$parts → x$next")
                 if (next <= 1) {
-                    hostParts.remove(host)
+                    hostParts[host] = 1
                     return single()
                 }
                 hostParts[host] = next
@@ -733,7 +747,7 @@ object DownloadEngine {
                 downloadClient.newCall(req.build()).execute().use { resp ->
                     val code = resp.code
                     if (code == 429 || code == 503) throw ThrottledException()
-                    if (code == 200) throw RangeUnsupportedException()
+                    if (code == 200 || code == 403 || code == 405 || code == 416) throw RangeUnsupportedException()
                     if (code != 206) throw IOException("HTTP $code")
                     val ct = resp.header("Content-Type").orEmpty()
                     if (ct.contains("text/html", ignoreCase = true)) {
