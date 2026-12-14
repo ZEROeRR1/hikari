@@ -21937,7 +21937,7 @@ class PlayerActivity : ComponentActivity() {
         }
 
         try {
-            val wv = android.webkit.WebView(this)
+            val wv = android.webkit.WebView(this@PlayerActivity)
             webView = wv
             val rawUa = baseHeaders.entries
                 .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
