@@ -446,7 +446,9 @@ object DownloadEngine {
         val bytesAcc = AtomicLong(0L)
         val doneDurMsAcc = AtomicLong(0L)
         val nextSeg = AtomicInteger(0)
-        val workers = minOf(SEGMENT_CONCURRENCY, segs.size)
+        val plHost = runCatching { java.net.URI(finalUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+        val maxWorkers = if (plHost.endsWith("hakunaymatata.com") || plHost.contains("vidlink")) 3 else SEGMENT_CONCURRENCY
+        val workers = minOf(maxWorkers, segs.size)
         coroutineScope {
             repeat(workers) {
                 launch {
@@ -630,7 +632,7 @@ object DownloadEngine {
                 }
                 Logs.log("Download", "multi throttled $host x$parts → x$next")
                 if (next <= 1) {
-                    hostParts[host] = 1
+                    hostParts.remove(host)
                     return single()
                 }
                 hostParts[host] = next
@@ -650,6 +652,7 @@ object DownloadEngine {
                 header("Range", "bytes=0-0")
             }.build()
             downloadClient.newCall(rangeReq).execute().use { resp ->
+                if (resp.code == 429 || resp.code == 503) return@withContext -1L
                 if (resp.code == 206) {
                     val cr = resp.header("Content-Range")
                     val total = cr?.substringAfter('/')?.trim()?.toLongOrNull()
@@ -747,7 +750,7 @@ object DownloadEngine {
                 downloadClient.newCall(req.build()).execute().use { resp ->
                     val code = resp.code
                     if (code == 429 || code == 503) throw ThrottledException()
-                    if (code == 200 || code == 403 || code == 405 || code == 416) throw RangeUnsupportedException()
+                    if (code == 200) throw RangeUnsupportedException()
                     if (code != 206) throw IOException("HTTP $code")
                     val ct = resp.header("Content-Type").orEmpty()
                     if (ct.contains("text/html", ignoreCase = true)) {
@@ -894,7 +897,23 @@ object DownloadEngine {
             if ((code == 428 || code == 403) && headerStep < 3 && byteRange == null) {
                 headerStep++
                 if (headerStep == 1) {
-                    effHeaders = effHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
+                    val hadRef = effHeaders.keys.any { it.equals("Referer", ignoreCase = true) }
+                    if (hadRef) {
+                        effHeaders = effHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) && !it.equals("Origin", ignoreCase = true) }
+                    } else {
+                        val selfOrigin = runCatching {
+                            val u = java.net.URI(url)
+                            if (u.scheme != null && u.host != null) {
+                                val port = if (u.port > 0 && u.port != 80 && u.port != 443) ":${u.port}" else ""
+                                "${u.scheme}://${u.host}$port"
+                            } else null
+                        }.getOrNull()
+                        effHeaders = if (selfOrigin != null) {
+                            effHeaders + mapOf("Referer" to "$selfOrigin/", "Origin" to selfOrigin)
+                        } else {
+                            effHeaders
+                        }
+                    }
                 } else if (headerStep == 2) {
                     effHeaders = effHeaders.filterKeys { it.equals("User-Agent", ignoreCase = true) }
                 } else {

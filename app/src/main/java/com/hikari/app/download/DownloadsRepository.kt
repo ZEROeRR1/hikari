@@ -396,7 +396,22 @@ object DownloadsRepository {
             throw IOException("Server gave a DASH stream — DASH downloads are not supported yet")
         }
         val m3u8 = m == MimeTypes.APPLICATION_M3U8 || (m == null && low.contains(".m3u8"))
-        if (resolved.url == task.url && m3u8 == task.isM3u8) return task
-        return task.copy(url = resolved.url, isM3u8 = m3u8)
+        val hasRef = task.headers.keys.any { it.equals("Referer", ignoreCase = true) }
+        val newHeaders = if (!hasRef && !resolved.referer.isNullOrBlank()) {
+            LinkedHashMap(task.headers).apply {
+                put("Referer", resolved.referer)
+                runCatching {
+                    val u = java.net.URI(resolved.referer)
+                    if (u.scheme != null && u.host != null) {
+                        val port = if (u.port > 0 && u.port != 80 && u.port != 443) ":${u.port}" else ""
+                        putIfAbsent("Origin", "${u.scheme}://${u.host}$port")
+                    }
+                }
+            }
+        } else {
+            task.headers
+        }
+        if (resolved.url == task.url && m3u8 == task.isM3u8 && newHeaders === task.headers) return task
+        return task.copy(url = resolved.url, headers = newHeaders, isM3u8 = m3u8)
     }
 }
