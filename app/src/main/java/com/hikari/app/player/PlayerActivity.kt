@@ -21613,9 +21613,8 @@ class PlayerActivity : ComponentActivity() {
                         if (isM3u8 && (resp.isSuccessful || code == 206)) {
                             masterBody = runCatching { resp.peekBody(262_144L).string() }.getOrNull()
                         }
-                        // On 401/403:
-                        // (1) Try self-origin Referer/Origin (whether missing OR set to a mismatched wrapper domain)
-                        // (2) Try bare request (no Referer/Origin)
+                        // On 401/403: try self-origin Referer/Origin (when missing or mismatched),
+                        // then fall back to bare request (no Referer/Origin).
                         if (code == 401 || code == 403) {
                             var recovered = false
                             val parsed = runCatching { android.net.Uri.parse(finalUrl) }.getOrNull()
@@ -21672,59 +21671,49 @@ class PlayerActivity : ComponentActivity() {
 
                 // Resolve master.m3u8 (#EXT-X-STREAM-INF) to its best muxed child media playlist
                 // when no separate TYPE=AUDIO rendition is declared, so 1DM+ downloads cleanly.
-                fun unwrapMasterM3u8(urlIn: String, bodyIn: String?, hdrsIn: Map<String, String>): String {
-                    var body = bodyIn
-                    if (body.isNullOrBlank()) {
-                        body = runCatching {
-                            val req = okhttp3.Request.Builder().url(urlIn)
-                            hdrsIn.forEach { (k, v) ->
-                                if (k.isNotBlank() && v.isNotBlank()) req.header(k, v)
-                            }
-                            followClient.newCall(req.build()).execute().use { r ->
-                                if (r.isSuccessful || r.code == 206) r.peekBody(262_144L).string() else null
-                            }
-                        }.getOrNull()
-                    }
-                    val playlistText = body ?: return urlIn
-                    if (!playlistText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) return urlIn
+                val playlistText = masterBody
+                if (!dnsFailed && !htmlTrap && isM3u8 &&
+                    !playlistText.isNullOrBlank() &&
+                    playlistText.contains("#EXT-X-STREAM-INF", ignoreCase = true)
+                ) {
                     val hasSeparateAudio = Regex(
                         "(?i)#EXT-X-MEDIA:[^\\r\\n]*TYPE=AUDIO[^\\r\\n]*URI=\"[^\"]+\""
                     ).containsMatchIn(playlistText)
-                    if (hasSeparateAudio) return urlIn
-
-                    val pLines = playlistText.lines()
-                    var bestBw = -1L
-                    var bestUri: String? = null
-                    var i = 0
-                    while (i < pLines.size) {
-                        val line = pLines[i].trim()
-                        if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
-                            val bw = Regex("(?i)BANDWIDTH=(\\d+)")
-                                .find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
-                            var j = i + 1
-                            while (j < pLines.size) {
-                                val candidate = pLines[j].trim()
-                                if (candidate.isNotEmpty() && !candidate.startsWith("#")) {
-                                    if (bw >= bestBw) {
-                                        bestBw = bw
-                                        bestUri = candidate
+                    if (!hasSeparateAudio) {
+                        val pLines = playlistText.lines()
+                        var bestBw = -1L
+                        var bestUri: String? = null
+                        var i = 0
+                        while (i < pLines.size) {
+                            val line = pLines[i].trim()
+                            if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                                val bw = Regex("(?i)BANDWIDTH=(\\d+)")
+                                    .find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                                var j = i + 1
+                                while (j < pLines.size) {
+                                    val candidate = pLines[j].trim()
+                                    if (candidate.isNotEmpty() && !candidate.startsWith("#")) {
+                                        if (bw >= bestBw) {
+                                            bestBw = bw
+                                            bestUri = candidate
+                                        }
+                                        i = j
+                                        break
                                     }
-                                    i = j
-                                    break
+                                    j++
                                 }
-                                j++
+                            }
+                            i++
+                        }
+                        if (!bestUri.isNullOrBlank()) {
+                            val resolvedVariant = runCatching {
+                                java.net.URI(finalUrl).resolve(bestUri).toString()
+                            }.getOrNull()
+                            if (!resolvedVariant.isNullOrBlank()) {
+                                finalUrl = resolvedVariant
                             }
                         }
-                        i++
                     }
-                    if (bestUri.isNullOrBlank()) return urlIn
-                    return runCatching {
-                        java.net.URI(urlIn).resolve(bestUri).toString()
-                    }.getOrNull()?.takeIf { it.isNotBlank() } ?: urlIn
-                }
-
-                if (!dnsFailed && !htmlTrap && isM3u8) {
-                    finalUrl = unwrapMasterM3u8(finalUrl, masterBody, chosenHeaders)
                 }
 
                 // For non-HLS direct files with Referer/Origin, check if CDN accepts clean headers
@@ -21796,13 +21785,11 @@ class PlayerActivity : ComponentActivity() {
                     sniffJob?.cancel()
                 }
                 val sniffed = try {
-                    coroutineScope {
-                        val j = async {
-                            sniffEmbedMediaWithWebView(finalSrc.url, finalHdrs, timeoutMs = 12_000L)
-                        }
-                        sniffJob = j
-                        j.await()
+                    val j = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.currentCoroutineContext()).async {
+                        sniffEmbedMediaWithWebView(finalSrc.url, finalHdrs, timeoutMs = 12_000L)
                     }
+                    sniffJob = j
+                    j.await()
                 } catch (_: Throwable) {
                     null
                 } finally {
@@ -21810,50 +21797,7 @@ class PlayerActivity : ComponentActivity() {
                 }
                 if (sniffCancelled) return@launch
                 if (sniffed != null && sniffed.url.isNotBlank()) {
-                    var resolvedSniffUrl = sniffed.url
-                    if (sniffed.isM3u8) {
-                        resolvedSniffUrl = withContext(Dispatchers.IO) {
-                            runCatching {
-                                val req = okhttp3.Request.Builder().url(sniffed.url)
-                                sniffed.headers.forEach { (k, v) ->
-                                    if (k.isNotBlank() && v.isNotBlank()) req.header(k, v)
-                                }
-                                PlayerHttp.client.newCall(req.build()).execute().use { r ->
-                                    val txt = if (r.isSuccessful || r.code == 206) r.peekBody(262_144L).string() else null
-                                    if (!txt.isNullOrBlank() &&
-                                        txt.contains("#EXT-X-STREAM-INF", ignoreCase = true) &&
-                                        !Regex("(?i)#EXT-X-MEDIA:[^\\r\\n]*TYPE=AUDIO[^\\r\\n]*URI=\"[^\"]+\"").containsMatchIn(txt)
-                                    ) {
-                                        val pLines = txt.lines()
-                                        var bestBw = -1L
-                                        var bestUri: String? = null
-                                        var idx = 0
-                                        while (idx < pLines.size) {
-                                            val ln = pLines[idx].trim()
-                                            if (ln.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
-                                                val bw = Regex("(?i)BANDWIDTH=(\\d+)").find(ln)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
-                                                var j = idx + 1
-                                                while (j < pLines.size) {
-                                                    val cand = pLines[j].trim()
-                                                    if (cand.isNotEmpty() && !cand.startsWith("#")) {
-                                                        if (bw >= bestBw) { bestBw = bw; bestUri = cand }
-                                                        idx = j
-                                                        break
-                                                    }
-                                                    j++
-                                                }
-                                            }
-                                            idx++
-                                        }
-                                        if (!bestUri.isNullOrBlank()) {
-                                            java.net.URI(sniffed.url).resolve(bestUri).toString()
-                                        } else sniffed.url
-                                    } else sniffed.url
-                                }
-                            }.getOrDefault(sniffed.url)
-                        }
-                    }
-                    finalSrc = finalSrc.copy(url = resolvedSniffUrl, isM3u8 = sniffed.isM3u8)
+                    finalSrc = finalSrc.copy(url = sniffed.url, isM3u8 = sniffed.isM3u8)
                     finalHdrs = sniffed.headers
                     finalHtmlTrap = false
                 }
