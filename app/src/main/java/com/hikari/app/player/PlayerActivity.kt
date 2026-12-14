@@ -21497,12 +21497,12 @@ class PlayerActivity : ComponentActivity() {
 
                 val candHost = runCatching { java.net.URI(candidateUrl).host?.lowercase().orEmpty() }.getOrDefault("")
                 if (candHost.endsWith("hakunaymatata.com") && !isM3u8) {
-                    val cleanNoRef = baseHeaders.filterKeys {
-                        !it.equals("Referer", ignoreCase = true) && !it.equals("Origin", ignoreCase = true)
+                    val cleanHakuna = baseHeaders.filterKeys {
+                        !it.equals("User-Agent", ignoreCase = true)
                     }
                     return@withContext ExternalPrep(
                         rawSrc.copy(url = candidateUrl, isM3u8 = false),
-                        cleanNoRef,
+                        cleanHakuna,
                         contentType = "video/mp4",
                         dnsFailed = false,
                         htmlTrap = false,
@@ -21729,13 +21729,19 @@ class PlayerActivity : ComponentActivity() {
                 baseName
             }
 
+            val isHakunaDirect = uri.host?.lowercase()?.endsWith("hakunaymatata.com") == true &&
+                !src.isM3u8 && !lowPath.endsWith(".m3u8")
+
             val finalHeaders = LinkedHashMap<String, String>(headers)
-            if (finalHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+            if (isHakunaDirect) {
+                finalHeaders.keys.removeAll { it.equals("User-Agent", ignoreCase = true) }
+            } else if (finalHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
                 finalHeaders["User-Agent"] = Http.UA
             }
             val refererVal = finalHeaders.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
                 ?: finalHeaders.entries.firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value
-            val uaVal = finalHeaders.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+            val uaVal = if (isHakunaDirect) null
+                else finalHeaders.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
             val cookieVal = finalHeaders.entries.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value
 
             val view = android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
