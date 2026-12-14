@@ -501,6 +501,11 @@ class NuvioScraper(override val config: ProviderConfig) : ContentProvider {
         putHeaders(headers)
         // Always send a browser UA unless the provider explicitly set one.
         h.putIfAbsent("User-Agent", Http.UA)
+        val streamHost = runCatching { java.net.URI(url).host?.lowercase() }.getOrNull().orEmpty()
+        if (streamHost.endsWith("hakunaymatata.com")) {
+            h.putIfAbsent("Referer", "https://vidlink.pro/")
+            h.putIfAbsent("Origin", "https://vidlink.pro")
+        }
 
         val subs = mutableListOf<SubtitleSource>()
         val subArr = runCatching { s.getJSONArray("subtitles") }.getOrNull()
