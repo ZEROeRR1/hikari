@@ -16224,7 +16224,13 @@ class PlayerActivity : ComponentActivity() {
                 } catch (_: Throwable) { }
             }
             val headers = if (isCs3Probe) clean else when (headerVariant) {
-                1 -> if (mandatoryRef) base else base.filterKeys { !it.equals("Referer", ignoreCase = true) }
+                1 -> if (mandatoryRef) {
+                    base
+                } else if (base.keys.any { it.equals("Referer", ignoreCase = true) }) {
+                    base.filterKeys { !it.equals("Referer", ignoreCase = true) && !it.equals("Origin", ignoreCase = true) }
+                } else {
+                    selfOriginHeaders(src.url, base)
+                }
                 2 -> if (mandatoryRef) base.filterKeys { it.equals("Referer", ignoreCase = true) || it.equals("User-Agent", ignoreCase = true) } else emptyMap()
                 else -> base
             }
@@ -16457,7 +16463,13 @@ class PlayerActivity : ComponentActivity() {
             com.hikari.app.cs3.Cs3MainApiProvider.isRefererMandatory(src.url)
         }.getOrDefault(false)
         val sourceHeaders = if (isCs3Source && headerVariant == 0) cleanHeaders else when (headerVariant) {
-            1 -> if (mandatoryRef2) baseHeaders else baseHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
+            1 -> if (mandatoryRef2) {
+                baseHeaders
+            } else if (baseHeaders.keys.any { it.equals("Referer", ignoreCase = true) }) {
+                baseHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) && !it.equals("Origin", ignoreCase = true) }
+            } else {
+                selfOriginHeaders(src.url, baseHeaders)
+            }
             2 -> if (mandatoryRef2) baseHeaders.filterKeys { it.equals("Referer", ignoreCase = true) || it.equals("User-Agent", ignoreCase = true) } else emptyMap()
             else -> baseHeaders
         }
@@ -20348,26 +20360,25 @@ class PlayerActivity : ComponentActivity() {
      *  explicitly set Referer is never overridden. */
     private fun withKnownHotlinkReferer(url: String, h: Map<String, String>): Map<String, String> {
         if (h.keys.any { it.equals("Referer", ignoreCase = true) }) return h
-        val low = url.lowercase()
-        return when {
-            low.contains("fastream") -> h + ("Referer" to "https://fastream.to")
-            low.contains("hakunaymatata.com") || low.contains("vidlink.pro") -> h + mapOf(
+        if (url.contains("fastream", ignoreCase = true)) return h + ("Referer" to "https://fastream.to")
+        if (url.contains("hakunaymatata.com", ignoreCase = true)) {
+            return h + mapOf(
                 "Referer" to "https://vidlink.pro/",
                 "Origin" to "https://vidlink.pro",
             )
-            low.contains("megacloud") -> h + mapOf(
-                "Referer" to "https://megacloud.tv/",
-                "Origin" to "https://megacloud.tv",
-            )
-            low.contains("rabbitstream") -> h + mapOf(
-                "Referer" to "https://rabbitstream.net/",
-                "Origin" to "https://rabbitstream.net",
-            )
-            low.contains("filemoon") -> h + ("Referer" to "https://filemoon.sx/")
-            low.contains("streamwish") -> h + ("Referer" to "https://streamwish.to/")
-            low.contains("vidhide") -> h + ("Referer" to "https://vidhidepro.com/")
-            else -> h
         }
+        return h
+    }
+
+    private fun selfOriginHeaders(url: String, h: Map<String, String>): Map<String, String> {
+        val origin = runCatching {
+            val u = java.net.URI(url)
+            val scheme = u.scheme ?: return@runCatching null
+            val host = u.host ?: return@runCatching null
+            val port = if (u.port > 0 && u.port != 80 && u.port != 443) ":${u.port}" else ""
+            "$scheme://$host$port"
+        }.getOrNull() ?: return h
+        return h + mapOf("Referer" to "$origin/", "Origin" to origin)
     }
 
     /** True for an extension's own local server URL (its /m3u8 proxy, e.g.
@@ -22672,6 +22683,14 @@ private class RetryFriendlyLoadErrorPolicy :
         if (now - startedAt > MAX_RETRY_WINDOW_MS) {
             firstErrorAt.remove(loadErrorInfo.loadEventInfo.loadTaskId)
             return C.TIME_UNSET
+        }
+        val ex = loadErrorInfo.exception
+        if (ex is HttpDataSource.InvalidResponseCodeException && ex.responseCode == 429) {
+            val ra = ex.headerFields.entries
+                .firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }
+                ?.value?.firstOrNull()?.trim()?.toLongOrNull()?.coerceIn(1L, 8L)
+            if (ra != null) return ra * 1000L
+            return minOf(2_000L * (1L shl (loadErrorInfo.errorCount - 1).coerceIn(0, 2)), 8_000L)
         }
         return minOf(loadErrorInfo.errorCount * 500L, 2_000L)
     }
