@@ -445,7 +445,11 @@ class NuvioScraper(override val config: ProviderConfig) : ContentProvider {
                 logNuvioOutcome(config, asked, msg, fetchMark)
             }
             val distinct = out.distinctBy { it.url }
-            com.hikari.app.net.StreamProbe.warmAsync(distinct)
+            val warmable = distinct.filterNot { s ->
+                runCatching { java.net.URI(s.url).host?.lowercase()?.endsWith("hakunaymatata.com") == true }
+                    .getOrDefault(false)
+            }
+            if (warmable.isNotEmpty()) com.hikari.app.net.StreamProbe.warmAsync(warmable)
             distinct
         }
 
