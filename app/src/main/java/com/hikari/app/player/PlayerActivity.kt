@@ -3788,20 +3788,6 @@ class PlayerActivity : ComponentActivity() {
                     if (fresh.isEmpty()) return@collect
                     sources = sources + fresh
                     notifySourcesChanged()
-                    // Deduplicate and cap total warmed servers per session (max 8) so long
-                    // multi-extension searches don't exhaust memory and close the search page.
-                    if (!downloadPickMode && !renderedFirstFrame && sessionWarmedCount < 8) {
-                        val remaining = 8 - sessionWarmedCount
-                        val warmSlice = fresh
-                            .filter { !it.isTorrent && it.url.isNotBlank() && warmedUrls.add(it.url) }
-                            .take(remaining)
-                        if (warmSlice.isNotEmpty()) {
-                            sessionWarmedCount += warmSlice.size
-                            lifecycleScope.launch(Dispatchers.IO) {
-                                runCatching { StreamProbe.warm(warmSlice.map { it.toStreamSource() }) }
-                            }
-                        }
-                    }
                     // A stalled server (see [awaitReplacementForStalledServer])
                     // is replaced by the first thing that lands here, so a
                     // playback that opened on one slow server recovers by
@@ -3873,16 +3859,6 @@ class PlayerActivity : ComponentActivity() {
         // paid again when ExoPlayer starts pulling.
         client = PlayerHttp.client
 
-        // Resolve every not-yet-known server while the first one starts: the
-        // probe cache then answers instantly for a "Select server" pick, a
-        // failover, a retry, or a later replay of the same video. Skipped in
-        // download-pick mode: nothing is going to play there, so probing (and
-        // holding network bandwidth) while the user chooses a server is pure
-        // waste.
-        if (!downloadPickMode && sources.isNotEmpty()) lifecycleScope.launch(Dispatchers.IO) {
-            val bounded = sources.filter { !it.isTorrent && it.url.isNotBlank() }.take(12)
-            if (bounded.isNotEmpty()) runCatching { StreamProbe.warm(bounded.map { it.toStreamSource() }) }
-        }
 
         // If servers are already here (e.g. WebView playback or a source list
         // handed in directly), start on the server this video was last played
@@ -11251,10 +11227,6 @@ class PlayerActivity : ComponentActivity() {
         serverHeader.addView(searchBar, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, (3 * density).toInt()
         ))
-        // The backdrop rotation list, filled by the artUrl block below while
-        // the panel builds (the intent's plural header art, first = opening
-        // frame). The loop starts after the show, further below.
-        var artLoopUrls: List<String> = emptyList()
        // The in-player reopen is always the horizontal full-bleed page:
         // the rows float directly over the art, no dark box behind them,
         // edge to edge in any orientation. TV keeps horizontal as before.
@@ -11308,53 +11280,8 @@ class PlayerActivity : ComponentActivity() {
             // dimmed-video background. The rest of the list rotates every 2s
             // (see the art loop after the show below). Vertical passes the
             // plural portrait posters instead, same rotation.
-            artUrl = run {
-                // Vertical reads portrait (CENTER_CROP fills the page):
-                // the plural TMDB posters when there are several (they
-                // rotate — see the art loop after the show), else the
-                // single histPoster resolved through PosterLoader, else
-                // the first backdrop. Horizontal keeps the backdrop
-                // rotation as now.
-                if (verticalSheet) {
-                    // Vertical reads portrait: the plural TMDB posters the
-                    // detail screen passes rotate every 2.5s like the
-                    // horizontal backdrops (see the art loop after the show).
-                    // A lone poster — or none — keeps the old single-frame
-                    // path: the histPoster resolved through PosterLoader so
-                    // data/token posters load too, else the first backdrop.
-                    val posters = intent?.getStringArrayListExtra("serverPosters")
-                        ?.filter { it.isNotBlank() }?.distinct()?.take(8).orEmpty()
-                    if (posters.size > 1) {
-                        artLoopUrls = posters
-                        posters.first()
-                    } else if (posters.size == 1) {
-                        artLoopUrls = emptyList()
-                        posters.first()
-                    } else {
-                        val poster = intent?.getStringExtra("histPoster")?.takeIf { it.isNotBlank() }
-                        val resolved = poster?.let { PosterLoader.model(it) }
-                        if (resolved != null) {
-                            artLoopUrls = emptyList()
-                            resolved
-                        } else {
-                            val loop = intent?.getStringArrayListExtra("serverArts")
-                                ?.filter { it.isNotBlank() }?.distinct()?.take(8).orEmpty()
-                            artLoopUrls = emptyList()
-                            (loop.firstOrNull()
-                                ?: intent?.getStringExtra("serverArt"))?.takeIf { it.isNotBlank() }
-                        }
-                    }
-                } else {
-                    val loop = intent?.getStringArrayListExtra("serverArts")
-                        ?.filter { it.isNotBlank() }?.distinct()?.take(8).orEmpty()
-                    artLoopUrls = loop
-                    (loop.firstOrNull()
-                        ?: intent?.getStringExtra("serverArt"))?.takeIf { it.isNotBlank() }
-                }
-            },
-            // Lighter window dim so the title art reads through the scrim.
-            // Vertical keeps the default boxed dim over the poster.
-            dimAmount = if (verticalSheet) 0.65f else 0.30f,
+            // Solid black background on the server search page for clear text contrast and lower load.
+            dimAmount = 0.96f,
                 headerView = serverHeader,
                 // Compact title: the reference sheet's header is a small line
             // over the art, not a billboard — the list gets the room.
@@ -11366,29 +11293,6 @@ class PlayerActivity : ComponentActivity() {
             ghostPanel = true,
             centered = verticalSheet,
         )
-        // Backdrop rotation, every 2.5s: the art view was tagged in
-        // presentGlass, and artLoopUrls (filled by the artUrl block above)
-        // holds the plural header art with the opening frame first. A single
-        // frame — or none — needs no loop. The small crossfade-free swap
-        // matches the header: Coil replaces the pixels in place, the scrim
-        // stays untouched, rows never move.
-        if (artLoopUrls.size > 1) {
-            val artView = dialog.window?.decorView
-                ?.findViewWithTag<android.widget.ImageView>("glassArtView")
-            if (artView != null) {
-                var artIndex = 0
-                artLoopJob?.cancel()
-                artLoopJob = lifecycleScope.launch {
-                    while (isActive && dialog.isShowing) {
-                        delay(2_500L)
-                        if (!dialog.isShowing) break
-                        artIndex = (artIndex + 1) % artLoopUrls.size
-                        val url = artLoopUrls[artIndex]
-                        runCatching { artView.load(url) }
-                    }
-                }
-            }
-        }
         // The dialog is on screen from here: converge the list on the live
         // session one more time, on the window's own message queue. The open
         // path above rebuilt while the views were still unattached, and any
@@ -11810,12 +11714,6 @@ class PlayerActivity : ComponentActivity() {
             !epNm.equals("Episode $epN", ignoreCase = true) && !epNm.equals(epLabel, ignoreCase = true)
         val mainTitle = if (epNameUseful) epNm else showTitle
         val subTitle = if (epNameUseful) showTitle else ""
-        val artModel: Any? =
-            intent?.getStringArrayListExtra("serverArts")?.firstOrNull { it.isNotBlank() }
-                ?: intent?.getStringExtra("serverArt")?.takeIf { it.isNotBlank() }
-                ?: PosterLoader.model(intent?.getStringExtra("bannerBackdrop")?.takeIf { it.isNotBlank() })
-                ?: PosterLoader.model(intent?.getStringExtra("histPoster")?.takeIf { it.isNotBlank() })
-
         val tvTitleLogo: Any? = if (playerTvRemote()) {
             PosterLoader.model(intent?.getStringExtra("titleLogo")?.takeIf { it.isNotBlank() })
         } else null
@@ -11825,9 +11723,8 @@ class PlayerActivity : ComponentActivity() {
             episodeLabel = epLabel,
             mainTitle = mainTitle,
             subTitle = subTitle,
-            artModel = artModel,
             isTv = playerTvRemote(),
-            loadImage = { iv, model -> runCatching { iv.load(model) } },
+            loadImage = { _, _ -> },
             focusRing = { tvFocusRing() },
             onBack = { dialog.dismiss() },
             onRefresh = {
@@ -21242,59 +21139,6 @@ class PlayerActivity : ComponentActivity() {
      *  download. */
     private fun chooseQualityThenDownload(kind: DownloadKind) {
         val src = sources.getOrNull(currentIndex)
-        if (src != null && !src.isTorrent && !src.torrentStream && !src.local &&
-            StreamProbe.needsResolve(src.url, src.isTorrent, src.isM3u8, src.isMpd)
-        ) {
-            var cancelled = false
-            var resolveJob: Job? = null
-            val progress = showGlassProgress(
-                I18n.t("Extracting stream"),
-                I18n.t("Capturing video link from embed page…"),
-                cancelable = true,
-            ) {
-                cancelled = true
-                resolveJob?.cancel()
-            }
-            resolveJob = lifecycleScope.launch {
-                val baseHdrs = LinkedHashMap<String, String>().apply {
-                    putAll(withKnownHotlinkReferer(src.url, sanitizeHeaders(src.headers)))
-                    putIfAbsent("User-Agent", Http.UA)
-                }
-                val probed = withContext(Dispatchers.IO) {
-                    runCatching { withTimeoutOrNull(8_000L) { StreamProbe.resolve(src.url, baseHdrs) } }.getOrNull()
-                }
-                val resolvedSrc = if (probed != null && probed.url.isNotBlank() && probed.url != src.url) {
-                    val m3u8 = probed.mime == MimeTypes.APPLICATION_M3U8 || probed.url.contains(".m3u8", true)
-                    val mpd = probed.mime == MimeTypes.APPLICATION_MPD || probed.url.contains(".mpd", true)
-                    val mergedH = LinkedHashMap(baseHdrs).apply {
-                        if (!probed.referer.isNullOrBlank()) {
-                            put("Referer", probed.referer)
-                            originOfUrl(probed.referer)?.let { putIfAbsent("Origin", it) }
-                        }
-                    }
-                    src.copy(url = probed.url, headers = mergedH, isM3u8 = m3u8, isMpd = mpd)
-                } else {
-                    val sniffed = sniffEmbedMediaWithWebView(src.url, baseHdrs, timeoutMs = 12_000L)
-                    if (sniffed != null && sniffed.url.isNotBlank()) {
-                        src.copy(url = sniffed.url, headers = sniffed.headers, isM3u8 = sniffed.isM3u8)
-                    } else {
-                        src
-                    }
-                }
-                runCatching { progress.dismiss() }
-                if (cancelled || isFinishing || isDestroyed) return@launch
-                if (resolvedSrc !== src && currentIndex in sources.indices) {
-                    sources = sources.toMutableList().also { it[currentIndex] = resolvedSrc }
-                }
-                proceedQualityThenDownload(kind)
-            }
-            return
-        }
-        proceedQualityThenDownload(kind)
-    }
-
-    private fun proceedQualityThenDownload(kind: DownloadKind) {
-        val src = sources.getOrNull(currentIndex)
         val isHls = src != null &&
             (src.isM3u8 || src.url.substringBefore('?').lowercase().contains(".m3u8"))
         val known = availableVideoQualities()
@@ -21510,521 +21354,42 @@ class PlayerActivity : ComponentActivity() {
     private fun openInExternalManager() {
         val rawSrc = sources.getOrNull(currentIndex)
         if (rawSrc == null || rawSrc.url.isBlank()) return
-        lifecycleScope.launch {
-            class ExternalPrep(
-                val src: PlayerSource,
-                val headers: Map<String, String>,
-                val contentType: String = "",
-                val dnsFailed: Boolean = false,
-                val htmlTrap: Boolean = false,
-            )
-
-            val prep = withContext(Dispatchers.IO) {
-                val normUrl = normalizeDownloadableUrl(rawSrc.url)
-                val unwrapped = resolveSingleHubCloudUrl(normUrl, rawSrc.headers)
-                val candidateUrl = if (unwrapped != rawSrc.url) unwrapped else normUrl
-                val baseHeaders = LinkedHashMap<String, String>().apply {
-                    putAll(withKnownHotlinkReferer(candidateUrl, sanitizeHeaders(rawSrc.headers)))
-                    if (keys.none { it.equals("User-Agent", ignoreCase = true) }) {
-                        put("User-Agent", Http.UA)
-                    }
-                }
-                val followClient = PlayerHttp.client.newBuilder()
-                    .followRedirects(true)
-                    .followSslRedirects(true)
-                    .connectTimeout(3_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
-                    .readTimeout(4_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
-                    .build()
-
-                // Harvest any WebView/Cloudflare cookies for the candidate URL if Cookie header is missing
-                runCatching {
-                    if (baseHeaders.keys.none { it.equals("Cookie", ignoreCase = true) }) {
-                        val cm = android.webkit.CookieManager.getInstance()
-                        val ck = cm.getCookie(candidateUrl)?.takeIf { it.isNotBlank() }
-                            ?: cm.getCookie(rawSrc.url)?.takeIf { it.isNotBlank() }
-                        if (!ck.isNullOrBlank()) baseHeaders["Cookie"] = ck
-                    }
-                }
-
-                var finalUrl = candidateUrl
-                var contentType = ""
-                var dnsFailed = false
-                var htmlTrap = false
-                var isM3u8 = rawSrc.isM3u8 || candidateUrl.contains(".m3u8", true)
-                var chosenHeaders: Map<String, String> = baseHeaders
-                var masterBody: String? = null
-
-                fun mergeCookies(resp: okhttp3.Response, current: Map<String, String>): Map<String, String> {
-                    val setCookies = resp.headers("Set-Cookie")
-                        .mapNotNull { it.substringBefore(';').trim().takeIf { c -> c.contains('=') } }
-                    if (setCookies.isEmpty()) return current
-                    val out = LinkedHashMap<String, String>(current)
-                    val key = out.keys.firstOrNull { it.equals("Cookie", ignoreCase = true) } ?: "Cookie"
-                    val existing = out[key].orEmpty()
-                    out[key] = (existing.split(';').map { it.trim() }.filter { it.isNotEmpty() } + setCookies)
-                        .distinctBy { it.substringBefore('=') }
-                        .joinToString("; ")
-                    return out
-                }
-
-                val candHost = runCatching { java.net.URI(candidateUrl).host?.lowercase().orEmpty() }.getOrDefault("")
-                if (candHost.endsWith("hakunaymatata.com") && !isM3u8) {
-                    val cleanHakuna = baseHeaders.filterKeys {
-                        !it.equals("User-Agent", ignoreCase = true)
-                    }
-                    return@withContext ExternalPrep(
-                        rawSrc.copy(url = candidateUrl, isM3u8 = false),
-                        cleanHakuna,
-                        contentType = "video/mp4",
-                        dnsFailed = false,
-                        htmlTrap = false,
-                    )
-                }
-
-                try {
-                    val reqB = okhttp3.Request.Builder().url(candidateUrl)
-                    if (!isM3u8) reqB.header("Range", "bytes=0-1023")
-                    baseHeaders.forEach { (k, v) ->
-                        if (k.isNotBlank() && v.isNotBlank()) reqB.header(k, v)
-                    }
-                    followClient.newCall(reqB.build()).execute().use { resp ->
-                        val landed = resp.request.url.toString()
-                        if (landed.isNotBlank()) finalUrl = landed
-                        contentType = resp.header("Content-Type").orEmpty().lowercase()
-                        val code = resp.code
-                        chosenHeaders = mergeCookies(resp, chosenHeaders)
-                        if (contentType.contains("mpegurl") || finalUrl.contains(".m3u8", true)) {
-                            isM3u8 = true
-                        }
-                        if (code == 429) {
-                            chosenHeaders = chosenHeaders.filterKeys {
-                                !it.equals("Referer", ignoreCase = true) && !it.equals("Origin", ignoreCase = true)
-                            }
-                        } else if (contentType.contains("text/html")) {
-                            val snippet = runCatching {
-                                resp.peekBody(2048L).string()
-                            }.getOrDefault("")
-                            if (snippet.contains("#EXTM3U", ignoreCase = true)) {
-                                isM3u8 = true
-                            } else {
-                                htmlTrap = true
-                            }
-                        }
-                        if (isM3u8 && (resp.isSuccessful || code == 206)) {
-                            masterBody = runCatching { resp.peekBody(262_144L).string() }.getOrNull()
-                        }
-                        // On 401/403: try self-origin Referer/Origin (when missing or mismatched),
-                        // then fall back to bare request (no Referer/Origin).
-                        if (code == 401 || code == 403) {
-                            var recovered = false
-                            val parsed = runCatching { android.net.Uri.parse(finalUrl) }.getOrNull()
-                            val scheme = parsed?.scheme?.takeIf { it.isNotBlank() } ?: "https"
-                            val host = parsed?.host?.takeIf { it.isNotBlank() }
-                            if (host != null) {
-                                val origin = "$scheme://$host"
-                                val curRef = baseHeaders.entries
-                                    .firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value.orEmpty()
-                                if (!curRef.startsWith(origin, ignoreCase = true)) {
-                                    val synth = LinkedHashMap<String, String>(baseHeaders).apply {
-                                        put("Referer", "$origin/")
-                                        put("Origin", origin)
-                                    }
-                                    val retryReq = okhttp3.Request.Builder().url(finalUrl)
-                                    if (!isM3u8) retryReq.header("Range", "bytes=0-1023")
-                                    synth.forEach { (k, v) ->
-                                        if (k.isNotBlank() && v.isNotBlank()) retryReq.header(k, v)
-                                    }
-                                    runCatching {
-                                        followClient.newCall(retryReq.build()).execute().use { r2 ->
-                                            if (r2.isSuccessful || r2.code == 206) {
-                                                chosenHeaders = mergeCookies(r2, synth)
-                                                if (isM3u8) {
-                                                    masterBody = runCatching { r2.peekBody(262_144L).string() }.getOrNull()
-                                                }
-                                                recovered = true
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if (!recovered) {
-                                runCatching {
-                                    val bareReq = okhttp3.Request.Builder().url(finalUrl)
-                                    if (!isM3u8) bareReq.header("Range", "bytes=0-1023")
-                                    followClient.newCall(bareReq.build()).execute().use { rBare ->
-                                        if (rBare.isSuccessful || rBare.code == 206) {
-                                            chosenHeaders = mergeCookies(rBare, emptyMap())
-                                            if (isM3u8) {
-                                                masterBody = runCatching { rBare.peekBody(262_144L).string() }.getOrNull()
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } catch (e: java.net.UnknownHostException) {
-                    dnsFailed = true
-                } catch (_: Throwable) {
-                    // Network hiccup during pre-check — fall through with best known URL & headers
-                }
-
-                // Resolve master.m3u8 (#EXT-X-STREAM-INF) to its best muxed child media playlist
-                // when no separate TYPE=AUDIO rendition is declared, so 1DM+ downloads cleanly.
-                val playlistText = masterBody
-                if (!dnsFailed && !htmlTrap && isM3u8 &&
-                    !playlistText.isNullOrBlank() &&
-                    playlistText.contains("#EXT-X-STREAM-INF", ignoreCase = true)
-                ) {
-                    val hasSeparateAudio = Regex(
-                        "(?i)#EXT-X-MEDIA:[^\\r\\n]*TYPE=AUDIO[^\\r\\n]*URI=\"[^\"]+\""
-                    ).containsMatchIn(playlistText)
-                    if (!hasSeparateAudio) {
-                        val pLines = playlistText.lines()
-                        var bestBw = -1L
-                        var bestUri: String? = null
-                        var i = 0
-                        while (i < pLines.size) {
-                            val line = pLines[i].trim()
-                            if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
-                                val bw = Regex("(?i)BANDWIDTH=(\\d+)")
-                                    .find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
-                                var j = i + 1
-                                while (j < pLines.size) {
-                                    val candidate = pLines[j].trim()
-                                    if (candidate.isNotEmpty() && !candidate.startsWith("#")) {
-                                        if (bw >= bestBw) {
-                                            bestBw = bw
-                                            bestUri = candidate
-                                        }
-                                        i = j
-                                        break
-                                    }
-                                    j++
-                                }
-                            }
-                            i++
-                        }
-                        if (!bestUri.isNullOrBlank()) {
-                            val resolvedVariant = runCatching {
-                                java.net.URI(finalUrl).resolve(bestUri).toString()
-                            }.getOrNull()
-                            if (!resolvedVariant.isNullOrBlank()) {
-                                finalUrl = resolvedVariant
-                            }
-                        }
-                    }
-                }
-
-                // For non-HLS direct files with Referer/Origin, check if CDN accepts clean headers
-                // (avoids 429 rate-limits in 1DM+), while ALWAYS preserving Referer/Origin for HLS (.m3u8).
-                val hasRefererOrOrigin = chosenHeaders.keys.any { k ->
-                    k.equals("Referer", ignoreCase = true) || k.equals("Origin", ignoreCase = true)
-                }
-                if (!dnsFailed && !htmlTrap && !isM3u8 && hasRefererOrOrigin) {
-                    val stripped = chosenHeaders.filterKeys { k ->
-                        !k.equals("Referer", ignoreCase = true) && !k.equals("Origin", ignoreCase = true)
-                    }
-                    runCatching {
-                        val reqNoRef = okhttp3.Request.Builder()
-                            .url(finalUrl)
-                            .header("Range", "bytes=0-0")
-                        stripped.forEach { (k, v) ->
-                            if (k.isNotBlank() && v.isNotBlank()) reqNoRef.header(k, v)
-                        }
-                        followClient.newCall(reqNoRef.build()).execute().use { r ->
-                            if (r.isSuccessful || r.code == 206) {
-                                chosenHeaders = stripped
-                            }
-                        }
-                    }
-                }
-
-                if (htmlTrap && !dnsFailed) {
-                    val probed = runCatching {
-                        withTimeoutOrNull(8_000L) {
-                            StreamProbe.resolve(finalUrl, chosenHeaders)
-                        }
-                    }.getOrNull()
-                    if (probed != null && probed.url.isNotBlank() && probed.url != finalUrl) {
-                        finalUrl = probed.url
-                        isM3u8 = probed.mime == MimeTypes.APPLICATION_M3U8 || finalUrl.contains(".m3u8", true)
-                        if (!probed.referer.isNullOrBlank()) {
-                            chosenHeaders = LinkedHashMap<String, String>(chosenHeaders).apply {
-                                put("Referer", probed.referer)
-                                originOfUrl(probed.referer)?.let { putIfAbsent("Origin", it) }
-                            }
-                        }
-                        htmlTrap = false
-                    }
-                }
-
-                val updatedSrc = rawSrc.copy(
-                    url = finalUrl,
-                    isM3u8 = isM3u8,
-                )
-                ExternalPrep(updatedSrc, chosenHeaders, contentType, dnsFailed, htmlTrap)
-            }
-
-            var finalSrc = prep.src
-            var finalHdrs = prep.headers
-            var finalHtmlTrap = prep.htmlTrap
-
-            // JS-rendered embed pages (e.g. modiplay.xyz, vidbolt.xyz, vidsrc) return an HTML shell
-            // to OkHttp and load the .m3u8/.mp4 via JavaScript. Sniff the stream inside an offscreen
-            // WebView (like 1DM's browser capture) before launching 1DM+.
-            if (!prep.dnsFailed && finalHtmlTrap && !isFinishing && !isDestroyed) {
-                var sniffCancelled = false
-                var sniffJob: Job? = null
-                val progress = showGlassProgress(
-                    I18n.t("Extracting stream"),
-                    I18n.t("Capturing video link from embed page…"),
-                    cancelable = true,
-                ) {
-                    sniffCancelled = true
-                    sniffJob?.cancel()
-                }
-                val sniffed = try {
-                    val j = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.currentCoroutineContext()).async {
-                        sniffEmbedMediaWithWebView(finalSrc.url, finalHdrs, timeoutMs = 12_000L)
-                    }
-                    sniffJob = j
-                    j.await()
-                } catch (_: Throwable) {
-                    null
-                } finally {
-                    runCatching { progress.dismiss() }
-                }
-                if (sniffCancelled) return@launch
-                if (sniffed != null && sniffed.url.isNotBlank()) {
-                    finalSrc = finalSrc.copy(url = sniffed.url, isM3u8 = sniffed.isM3u8)
-                    finalHdrs = sniffed.headers
-                    finalHtmlTrap = false
-                }
-            }
-
-            if (!prep.dnsFailed && !finalHtmlTrap) {
-                com.hikari.app.data.ServerRanker.recordSuccess(rawSrc.providerId, rawSrc.name, finalSrc.url, startupMs = 1_500L, weight = 0.85f)
-            }
-            launchExternalManagerWithHeaders(finalSrc, finalHdrs)
-        }
-    }
-
-    private class SniffedEmbedStream(
-        val url: String,
-        val isM3u8: Boolean,
-        val headers: Map<String, String>,
-    )
-
-    private fun originOfUrl(url: String): String? = runCatching {
-        val u = java.net.URI(url)
-        val scheme = u.scheme ?: return@runCatching null
-        val host = u.host ?: return@runCatching null
-        val port = if (u.port > 0 && u.port != 80 && u.port != 443) ":${u.port}" else ""
-        "$scheme://$host$port"
-    }.getOrNull()
-
-    /**
-     * Renders a JS-driven embed page (e.g. modiplay.xyz, vidbolt.xyz, vidsrc) in a temporary
-     * offscreen WebView and intercepts the network requests (just like 1DM's browser sniffer)
-     * to capture the real .m3u8 / .mp4 stream URL and its exact Referer/Origin/Cookie headers
-     * before transferring to 1DM+ or the built-in downloader.
-     */
-    @android.annotation.SuppressLint("SetJavaScriptEnabled")
-    private suspend fun sniffEmbedMediaWithWebView(
-        embedUrl: String,
-        baseHeaders: Map<String, String>,
-        timeoutMs: Long = 12_000L,
-    ): SniffedEmbedStream? = withContext(Dispatchers.Main) {
-        if (isFinishing || isDestroyed) return@withContext null
-        val root = window?.decorView as? ViewGroup ?: return@withContext null
-        val deferred = kotlinx.coroutines.CompletableDeferred<SniffedEmbedStream?>()
-        val handler = Handler(Looper.getMainLooper())
-        var bestScore = 0
-        var bestCandidate: SniffedEmbedStream? = null
-        var settleTask: Runnable? = null
-        var webView: android.webkit.WebView? = null
-
-        val embedOrigin = originOfUrl(embedUrl)
-        val initReferer = baseHeaders.entries
-            .firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
-            ?: embedOrigin?.let { "$it/" }
-
-        fun scoreMediaUrl(rawUrl: String): Pair<Int, Boolean>? {
-            if (!rawUrl.startsWith("http://", true) && !rawUrl.startsWith("https://", true)) return null
-            if (rawUrl == embedUrl) return null
-            val lower = rawUrl.lowercase()
-            val path = lower.substringBefore('?').substringBefore('#')
-            val fileName = path.substringAfterLast('/')
-
-            // Ignore static assets, subtitles, and ad/analytics domains
-            if (path.endsWith(".js") || path.endsWith(".css") || path.endsWith(".png") ||
-                path.endsWith(".jpg") || path.endsWith(".jpeg") || path.endsWith(".webp") ||
-                path.endsWith(".gif") || path.endsWith(".svg") || path.endsWith(".ico") ||
-                path.endsWith(".woff") || path.endsWith(".woff2") || path.endsWith(".vtt") ||
-                path.endsWith(".srt") || path.endsWith(".ts") || path.endsWith(".m4s") ||
-                path.endsWith(".aac") ||
-                "doubleclick" in lower || "googlesyndication" in lower ||
-                "google-analytics" in lower || "googletagmanager" in lower ||
-                "cloudflareinsights" in lower || "yandex" in lower ||
-                "facebook" in lower || "clarity.ms" in lower || "histats" in lower
-            ) return null
-
-            // Ignore individual HLS segment chunks (e.g. seg-1-s540p-v1.mp4) so the parent .m3u8 wins
-            if (fileName.startsWith("seg-") || fileName.startsWith("seg_") ||
-                fileName.startsWith("chunk-") || fileName.startsWith("frag-") ||
-                fileName.startsWith("init-")
-            ) return null
-
-            return when {
-                path.endsWith(".m3u8") || ".m3u8" in lower ||
-                    "/master/" in path || "/playlist/" in path -> 100 to true
-                path.endsWith(".mpd") || ".mpd" in lower -> 90 to false
-                path.endsWith(".mp4") || path.endsWith(".mkv") ||
-                    path.endsWith(".webm") || path.endsWith(".mov") -> 80 to false
-                else -> null
-            }
-        }
-
-        fun recordCandidate(
-            mediaUrl: String,
-            reqHeaders: Map<String, String>,
-            effectiveUa: String,
-        ) {
-            val scored = scoreMediaUrl(mediaUrl) ?: return
-            val (score, isHls) = scored
-            if (score < bestScore) return
-
-            val merged = LinkedHashMap<String, String>()
-            val ref = reqHeaders.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
-                ?.takeIf { it.isNotBlank() }
-                ?: embedUrl
-            merged["Referer"] = ref
-            val orig = reqHeaders.entries.firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value
-                ?.takeIf { it.isNotBlank() }
-                ?: originOfUrl(ref)
-                ?: embedOrigin
-            if (!orig.isNullOrBlank()) merged["Origin"] = orig
-
-            val ua = reqHeaders.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
-                ?.takeIf { it.isNotBlank() }
-                ?: effectiveUa
-            if (ua.isNotBlank()) merged["User-Agent"] = ua
-
-            val cookieParts = LinkedHashSet<String>()
-            reqHeaders.entries.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value
-                ?.split(';')?.map { it.trim() }?.filter { it.isNotEmpty() }?.let { cookieParts.addAll(it) }
-            runCatching {
-                val cm = android.webkit.CookieManager.getInstance()
-                cm.getCookie(mediaUrl)?.split(';')?.map { it.trim() }?.filter { it.isNotEmpty() }
-                    ?.let { cookieParts.addAll(it) }
-                cm.getCookie(embedUrl)?.split(';')?.map { it.trim() }?.filter { it.isNotEmpty() }
-                    ?.let { cookieParts.addAll(it) }
-            }
-            if (cookieParts.isNotEmpty()) {
-                merged["Cookie"] = cookieParts.distinctBy { it.substringBefore('=') }.joinToString("; ")
-            }
-
-            bestScore = score
-            bestCandidate = SniffedEmbedStream(mediaUrl, isHls, merged)
-
-            settleTask?.let { handler.removeCallbacks(it) }
-            val task = Runnable {
-                if (!deferred.isCompleted) deferred.complete(bestCandidate)
-            }
-            settleTask = task
-            handler.postDelayed(task, 450L)
-        }
-
-        try {
-            val wv = android.webkit.WebView(this@PlayerActivity)
-            webView = wv
-            val rawUa = baseHeaders.entries
-                .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
-                ?.takeIf { it.isNotBlank() }
-                ?: wv.settings.userAgentString.orEmpty()
-            val cleanUa = rawUa.replace("; wv", "").replace("wv)", ")").ifBlank { Http.UA }
-
-            wv.alpha = 0.01f
-            wv.isFocusable = false
-            wv.isClickable = false
-            wv.settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                databaseEnabled = true
-                mediaPlaybackRequiresUserGesture = false
-                mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                useWideViewPort = true
-                loadWithOverviewMode = true
-                userAgentString = cleanUa
-            }
-            runCatching {
-                val cm = android.webkit.CookieManager.getInstance()
-                cm.setAcceptCookie(true)
-                cm.setAcceptThirdPartyCookies(wv, true)
-            }
-
-            wv.webChromeClient = object : android.webkit.WebChromeClient() {
-                override fun onConsoleMessage(consoleMessage: android.webkit.ConsoleMessage?): Boolean = true
-            }
-
-            wv.webViewClient = object : android.webkit.WebViewClient() {
-                override fun shouldInterceptRequest(
-                    view: android.webkit.WebView?,
-                    request: android.webkit.WebResourceRequest?,
-                ): android.webkit.WebResourceResponse? {
-                    val reqUrl = request?.url?.toString().orEmpty()
-                    val hdrs = request?.requestHeaders.orEmpty()
-                    if (reqUrl.isNotBlank()) {
-                        handler.post { recordCandidate(reqUrl, hdrs, cleanUa) }
-                    }
-                    return super.shouldInterceptRequest(view, request)
-                }
-
-                override fun onPageFinished(view: android.webkit.WebView?, url: String?) {
-                    super.onPageFinished(view, url)
-                    val triggerJs = """
-                        (function() {
-                            try {
-                                var v = document.querySelector('video');
-                                if (v) {
-                                    v.muted = true;
-                                    if (v.paused) { var p = v.play(); if (p && p.catch) p.catch(function(){}); }
-                                }
-                                var btns = document.querySelectorAll('button, [role="button"], .play, [class*="play"], [id*="play"]');
-                                for (var i = 0; i < btns.length && i < 6; i++) {
-                                    try { btns[i].click(); } catch(e) {}
-                                }
-                            } catch(e) {}
-                        })();
-                    """.trimIndent()
-                    handler.postDelayed({ runCatching { view?.evaluateJavascript(triggerJs, null) } }, 400L)
-                    handler.postDelayed({ runCatching { view?.evaluateJavascript(triggerJs, null) } }, 1_500L)
-                    handler.postDelayed({ runCatching { view?.evaluateJavascript(triggerJs, null) } }, 3_000L)
-                }
-            }
-
-            root.addView(wv, FrameLayout.LayoutParams(2, 2))
-            val loadHeaders = LinkedHashMap<String, String>()
-            if (!initReferer.isNullOrBlank()) loadHeaders["Referer"] = initReferer
-            if (loadHeaders.isNotEmpty()) {
-                wv.loadUrl(embedUrl, loadHeaders)
+        val normUrl = normalizeDownloadableUrl(rawSrc.url)
+        val isM3u8 = rawSrc.isM3u8 ||
+            normUrl.substringBefore('?').substringBefore('#').lowercase().endsWith(".m3u8") ||
+            normUrl.contains(".m3u8", ignoreCase = true)
+        val headers = LinkedHashMap<String, String>().apply {
+            putAll(withKnownHotlinkReferer(normUrl, sanitizeHeaders(rawSrc.headers)))
+            val isHakunaDirect = runCatching {
+                android.net.Uri.parse(normUrl).host?.lowercase()?.endsWith("hakunaymatata.com") == true
+            }.getOrDefault(false) && !isM3u8
+            if (isHakunaDirect) {
+                keys.removeAll { it.equals("User-Agent", ignoreCase = true) }
             } else {
-                wv.loadUrl(embedUrl)
+                if (keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                    put("User-Agent", Http.UA)
+                }
+                // Provide a clean Referer/Origin for m3u8/HLS links when missing so 1DM can
+                // extract and fetch all playlist variants and segments without 403/400.
+                if (isM3u8 && none { it.key.equals("Referer", ignoreCase = true) }) {
+                    runCatching { android.net.Uri.parse(normUrl) }.getOrNull()?.let { u ->
+                        val scheme = u.scheme?.takeIf { it.isNotBlank() } ?: "https"
+                        val host = u.host?.takeIf { it.isNotBlank() }
+                        if (host != null) {
+                            val origin = "$scheme://$host"
+                            put("Referer", "$origin/")
+                            putIfAbsent("Origin", origin)
+                        }
+                    }
+                }
             }
-
-            withTimeoutOrNull(timeoutMs) { deferred.await() } ?: bestCandidate
-        } catch (_: Throwable) {
-            bestCandidate
-        } finally {
-            settleTask?.let { handler.removeCallbacks(it) }
-            webView?.let { wv ->
-                runCatching { wv.stopLoading() }
-                runCatching { wv.loadUrl("about:blank") }
-                runCatching { root.removeView(wv) }
-                runCatching { wv.destroy() }
+            if (keys.none { it.equals("Cookie", ignoreCase = true) }) {
+                runCatching {
+                    android.webkit.CookieManager.getInstance().getCookie(normUrl)?.takeIf { it.isNotBlank() }
+                }.getOrNull()?.let { ck -> put("Cookie", ck) }
             }
         }
+        launchExternalManagerWithHeaders(rawSrc.copy(url = normUrl, isM3u8 = isM3u8), headers)
     }
 
     private fun launchExternalManagerWithHeaders(src: PlayerSource, headers: Map<String, String>) {
