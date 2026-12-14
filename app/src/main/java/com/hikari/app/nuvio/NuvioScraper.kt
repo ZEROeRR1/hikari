@@ -507,8 +507,7 @@ class NuvioScraper(override val config: ProviderConfig) : ContentProvider {
         h.putIfAbsent("User-Agent", Http.UA)
         val streamHost = runCatching { java.net.URI(url).host?.lowercase() }.getOrNull().orEmpty()
         if (streamHost.endsWith("hakunaymatata.com")) {
-            h.putIfAbsent("Referer", "https://vidlink.pro/")
-            h.putIfAbsent("Origin", "https://vidlink.pro")
+            h.keys.removeAll { it.equals("Referer", ignoreCase = true) || it.equals("Origin", ignoreCase = true) }
         }
 
         val subs = mutableListOf<SubtitleSource>()
