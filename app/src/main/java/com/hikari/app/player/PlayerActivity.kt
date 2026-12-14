@@ -20348,8 +20348,26 @@ class PlayerActivity : ComponentActivity() {
      *  explicitly set Referer is never overridden. */
     private fun withKnownHotlinkReferer(url: String, h: Map<String, String>): Map<String, String> {
         if (h.keys.any { it.equals("Referer", ignoreCase = true) }) return h
-        if (url.contains("fastream", ignoreCase = true)) return h + ("Referer" to "https://fastream.to")
-        return h
+        val low = url.lowercase()
+        return when {
+            low.contains("fastream") -> h + ("Referer" to "https://fastream.to")
+            low.contains("hakunaymatata.com") || low.contains("vidlink.pro") -> h + mapOf(
+                "Referer" to "https://vidlink.pro/",
+                "Origin" to "https://vidlink.pro",
+            )
+            low.contains("megacloud") -> h + mapOf(
+                "Referer" to "https://megacloud.tv/",
+                "Origin" to "https://megacloud.tv",
+            )
+            low.contains("rabbitstream") -> h + mapOf(
+                "Referer" to "https://rabbitstream.net/",
+                "Origin" to "https://rabbitstream.net",
+            )
+            low.contains("filemoon") -> h + ("Referer" to "https://filemoon.sx/")
+            low.contains("streamwish") -> h + ("Referer" to "https://streamwish.to/")
+            low.contains("vidhide") -> h + ("Referer" to "https://vidhidepro.com/")
+            else -> h
+        }
     }
 
     /** True for an extension's own local server URL (its /m3u8 proxy, e.g.
