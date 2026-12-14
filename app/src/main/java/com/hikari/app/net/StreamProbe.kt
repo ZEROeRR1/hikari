@@ -30,7 +30,7 @@ object StreamProbe {
 
     /** The resolved form of a stream URL: what to actually play, and the mime
      *  to force (HLS/DASH) or null to let ExoPlayer sniff a normal container. */
-    data class Resolved(val url: String, val mime: String?)
+    data class Resolved(val url: String, val mime: String?, val referer: String? = null)
 
     private val badUrls = ConcurrentHashMap.newKeySet<String>()
 
@@ -42,6 +42,7 @@ object StreamProbe {
     // ftyp + mine wrapper-page URLs. The old 128KB × dozens of parallel
     // probes is what filled the 512MB heap and OOM'd in okio.Segment.
     private const val HEAD_BYTES = 16_384
+    private const val HTML_HEAD_BYTES = 32_768
     private const val RANGE_BYTES = "bytes=0-16383"
     private const val OCTET_SNIFF_BYTES = 8_192
     // Fix 2 (lazy probe): warm only the head of the list (origin-first), the
@@ -140,7 +141,11 @@ object StreamProbe {
                 val u = o.optString("u")
                 val at = o.optLong("at", 0L)
                 if (u.isNotBlank() && at > 0L && System.currentTimeMillis() - at < CACHE_TTL_MS) {
-                    cache[k] = Resolved(u, o.optString("m").ifBlank { null })
+                    cache[k] = Resolved(
+                        u,
+                        o.optString("m").ifBlank { null },
+                        o.optString("r").ifBlank { null },
+                    )
                     cacheAt[k] = at
                 }
             }
@@ -152,8 +157,14 @@ object StreamProbe {
             val f = cacheFile() ?: return
             val obj = JSONObject()
             cache.entries.toList().takeLast(CACHE_MAX).forEach { (k, v) ->
-                obj.put(k, JSONObject().put("u", v.url).put("m", v.mime ?: "")
-                    .put("at", cacheAt[k] ?: System.currentTimeMillis()))
+                obj.put(
+                    k,
+                    JSONObject()
+                        .put("u", v.url)
+                        .put("m", v.mime ?: "")
+                        .put("r", v.referer ?: "")
+                        .put("at", cacheAt[k] ?: System.currentTimeMillis()),
+                )
             }
             f.writeText(obj.toString())
         }
@@ -285,9 +296,28 @@ object StreamProbe {
     fun apply(src: StreamSource, resolved: Resolved): StreamSource {
         val m3u8 = resolved.mime == MimeTypes.APPLICATION_M3U8
         val mpd = resolved.mime == MimeTypes.APPLICATION_MPD
-        if (resolved.url == src.url && src.isM3u8 == m3u8 && src.isMpd == mpd) return src
-        return src.copy(url = resolved.url, isM3u8 = m3u8, isMpd = mpd)
+        val hasRef = src.headers.keys.any { it.equals("Referer", ignoreCase = true) }
+        val newHeaders = if (!hasRef && !resolved.referer.isNullOrBlank()) {
+            LinkedHashMap(src.headers).apply {
+                put("Referer", resolved.referer)
+                originOf(resolved.referer)?.let { putIfAbsent("Origin", it) }
+            }
+        } else {
+            src.headers
+        }
+        if (resolved.url == src.url && src.isM3u8 == m3u8 && src.isMpd == mpd && newHeaders === src.headers) {
+            return src
+        }
+        return src.copy(url = resolved.url, headers = newHeaders, isM3u8 = m3u8, isMpd = mpd)
     }
+
+    private fun originOf(url: String): String? = runCatching {
+        val u = java.net.URI(url)
+        val scheme = u.scheme ?: return@runCatching null
+        val host = u.host ?: return@runCatching null
+        val port = if (u.port > 0 && u.port != 80 && u.port != 443) ":${u.port}" else ""
+        "$scheme://$host$port"
+    }.getOrNull()
 
     /** Warms the cache for every source that needs resolution, a few at a time,
      *  so a server pick (or an auto-failover) is usually already cached. */
@@ -325,12 +355,16 @@ object StreamProbe {
         headers: Map<String, String>,
         depth: Int,
         deadline: Long,
+        inheritedReferer: String? = null,
     ): Resolved? {
         if (depth > MAX_DEPTH) return null
         if (System.currentTimeMillis() > deadline) return null
-        val response = get(url, headers) ?: return null
+        val response = get(url, headers, deadline, allowRange = true) ?: return null
+        var needFullHtmlRetry = false
+        var retryFinalUrl = url
         response.use { r ->
             val finalUrl = r.request.url.toString().ifBlank { url }
+            retryFinalUrl = finalUrl
             if (!r.isSuccessful) {
                 com.hikari.app.data.Logs.log("Probe", "hop ${r.code} host=${runCatching { java.net.URI(finalUrl).host ?: "-" }.getOrDefault("-")}")
                 if (CloudflareVerifier.isCloudflareChallenge(r)) {
@@ -344,19 +378,26 @@ object StreamProbe {
                 return null
             }
             val ct = r.headers["Content-Type"]?.lowercase() ?: ""
+            val resolvedRef = inheritedReferer ?: headers.entries
+                .firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
             // Return finalUrl (post-redirect) so ExoPlayer / 1DM+ connects directly
             // to the signed CDN instead of re-hitting the redirector.
             if (ct.contains("mpegurl") || ct.contains("m3u8")) {
-                return Resolved(finalUrl, MimeTypes.APPLICATION_M3U8)
+                return Resolved(finalUrl, MimeTypes.APPLICATION_M3U8, resolvedRef)
             }
             if (ct.contains("dash+xml") || ct.contains("mpd")) {
-                return Resolved(finalUrl, MimeTypes.APPLICATION_MPD)
+                return Resolved(finalUrl, MimeTypes.APPLICATION_MPD, resolvedRef)
             }
             if (ct.startsWith("video/") || ct.startsWith("audio/")) {
-                return Resolved(finalUrl, null)
+                return Resolved(finalUrl, null, resolvedRef)
             }
             val body = r.body ?: return null
-            val sniffLen = if ("octet-stream" in ct) OCTET_SNIFF_BYTES else HEAD_BYTES
+            val isTextEmbed = ct.contains("html") || ct.contains("javascript") || ct.contains("json") || ct.startsWith("text/")
+            val sniffLen = when {
+                "octet-stream" in ct -> OCTET_SNIFF_BYTES
+                isTextEmbed -> HTML_HEAD_BYTES
+                else -> HEAD_BYTES
+            }
             val head: String = try {
                 val buf = ByteArray(sniffLen)
                 val input = body.byteStream()
@@ -377,73 +418,112 @@ object StreamProbe {
                 return null
             }
             if (trimmed.startsWith("#EXTM3U") || ct.contains("mpegurl") || ct.contains("m3u8")) {
-                return Resolved(finalUrl, MimeTypes.APPLICATION_M3U8)
+                return Resolved(finalUrl, MimeTypes.APPLICATION_M3U8, resolvedRef)
             }
             if ((trimmed.startsWith("<?xml") && head.contains("<MPD")) || ct.contains("dash+xml")) {
-                return Resolved(finalUrl, MimeTypes.APPLICATION_MPD)
+                return Resolved(finalUrl, MimeTypes.APPLICATION_MPD, resolvedRef)
             }
             if (ct.startsWith("video/") || ct.startsWith("audio/") || looksLikeVideoBytes(head)) {
-                return Resolved(finalUrl, null)
+                return Resolved(finalUrl, null, resolvedRef)
             }
-            val candidates = candidates(head, finalUrl)
-            if (candidates.isEmpty()) {
-                com.hikari.app.data.Logs.log(
-                    "Probe",
-                    "dead-end host=${runCatching { java.net.URI(finalUrl).host ?: "-" }.getOrDefault("-")} " +
-                        "ct=${r.headers["Content-Type"] ?: "-"}",
-                )
-                return null
-            }
-            val nextHeaders = if (headers.keys.any { it.equals("Referer", ignoreCase = true) }) {
-                headers
-            } else {
-                val origin = runCatching {
-                    val u = java.net.URI(finalUrl)
-                    val s = u.scheme ?: "https"
-                    val h = u.host ?: return@runCatching null
-                    "$s://$h"
-                }.getOrNull()
-                if (origin != null) {
-                    headers + mapOf("Referer" to "$origin/", "Origin" to origin)
+            val foundCandidates = candidates(head, finalUrl)
+            if (foundCandidates.isEmpty()) {
+                // Embed HTML/JS truncated by 206 Range bytes=0-16383: retry once without Range
+                // so we can scan up to 32KB where player config <script> tags usually sit.
+                if (r.code == 206 && isTextEmbed && System.currentTimeMillis() + 1_500L < deadline) {
+                    needFullHtmlRetry = true
                 } else {
-                    headers
+                    com.hikari.app.data.Logs.log(
+                        "Probe",
+                        "dead-end host=${runCatching { java.net.URI(finalUrl).host ?: "-" }.getOrDefault("-")} " +
+                            "ct=${r.headers["Content-Type"] ?: "-"}",
+                    )
+                    return null
                 }
+            } else {
+                return followCandidates(foundCandidates, finalUrl, headers, depth, deadline)
             }
-            if (depth == 0 && candidates.size > 1) {
-                val pool = Executors.newFixedThreadPool(minOf(candidates.size, FOLLOW_TOP_FANOUT)) { runnable ->
-                    Thread(runnable, "hikari-probe").apply { isDaemon = true }
-                }
-                try {
-                    val done = ExecutorCompletionService<Resolved?>(pool)
-                    candidates.forEach { c ->
-                        done.submit(Callable { follow(c, nextHeaders, depth + 1, deadline) })
+        }
+        if (needFullHtmlRetry) {
+            val fullResp = get(retryFinalUrl, headers, deadline, allowRange = false) ?: return null
+            fullResp.use { r2 ->
+                if (!r2.isSuccessful) return null
+                val finalUrl2 = r2.request.url.toString().ifBlank { retryFinalUrl }
+                val body2 = r2.body ?: return null
+                val head2 = try {
+                    val buf = ByteArray(HTML_HEAD_BYTES)
+                    val input = body2.byteStream()
+                    var read = 0
+                    while (read < buf.size) {
+                        if (System.currentTimeMillis() > deadline) break
+                        val n = input.read(buf, read, buf.size - read)
+                        if (n < 0) break
+                        read += n
                     }
-                    repeat(candidates.size) {
-                        val res = runCatching { done.take().get() }.getOrNull()
-                        if (res != null) return res
-                    }
-                } finally {
-                    pool.shutdownNow()
+                    String(buf, 0, read, Charsets.ISO_8859_1)
+                } catch (_: Throwable) {
+                    return null
                 }
-                return null
+                val found2 = candidates(head2, finalUrl2)
+                if (found2.isEmpty()) return null
+                return followCandidates(found2, finalUrl2, headers, depth, deadline)
             }
-            for (c in candidates) {
-                val res = follow(c, nextHeaders, depth + 1, deadline)
-                if (res != null) return res
+        }
+        return null
+    }
+
+    private fun followCandidates(
+        candidates: List<String>,
+        embedPageUrl: String,
+        headers: Map<String, String>,
+        depth: Int,
+        deadline: Long,
+    ): Resolved? {
+        // Propagate the embed page as Referer/Origin on child hops so embed-hosted
+        // streams that enforce hotlink checks don't reject the probe with 403.
+        val hopHeaders = LinkedHashMap<String, String>(headers).apply {
+            put("Referer", embedPageUrl)
+            originOf(embedPageUrl)?.let { put("Origin", it) }
+        }
+        if (depth == 0 && candidates.size > 1) {
+            val pool = Executors.newFixedThreadPool(minOf(candidates.size, FOLLOW_TOP_FANOUT)) { runnable ->
+                Thread(runnable, "hikari-probe").apply { isDaemon = true }
+            }
+            try {
+                val done = ExecutorCompletionService<Resolved?>(pool)
+                candidates.forEach { c ->
+                    done.submit(Callable { follow(c, hopHeaders, depth + 1, deadline, embedPageUrl) })
+                }
+                repeat(candidates.size) {
+                    val res = runCatching { done.take().get() }.getOrNull()
+                    if (res != null) return res
+                }
+            } finally {
+                pool.shutdownNow()
             }
             return null
         }
+        for (c in candidates) {
+            val res = follow(c, hopHeaders, depth + 1, deadline, embedPageUrl)
+            if (res != null) return res
+        }
+        return null
     }
 
     /** Fetches [url] for probing. Sends a Range header so hosts stream just the
      *  opening bytes; if a strict CDN rejects Range (416/403/405), retries once
-     *  without Range. Returns null — never throws — on any failure. */
-    private fun get(url: String, headers: Map<String, String>): Response? {
-        fun exec(withRange: Boolean, reqHeaders: Map<String, String>): Response? {
+     *  without Range. On 429, honors a brief backoff within [deadline]. */
+    private fun get(
+        url: String,
+        headers: Map<String, String>,
+        deadline: Long,
+        allowRange: Boolean = true,
+    ): Response? {
+        fun exec(withRange: Boolean): Response? {
             val b = okhttp3.Request.Builder().url(url)
                 .header("User-Agent", Http.UA)
             if (withRange) b.header("Range", RANGE_BYTES)
-            reqHeaders.forEach { (k, v) -> if (!k.equals("Range", ignoreCase = true)) b.header(k, v) }
+            headers.forEach { (k, v) -> if (!k.equals("Range", ignoreCase = true)) b.header(k, v) }
             val call = client.newCall(b.build())
             activeCalls[call] = true
             callsByUrl.computeIfAbsent(url) { ConcurrentHashMap.newKeySet() }.add(call)
@@ -456,48 +536,47 @@ object StreamProbe {
                 runCatching { callsByUrl[url]?.remove(call) }
             }
         }
-        val first = exec(withRange = true, reqHeaders = headers) ?: return null
+        val first = exec(withRange = allowRange) ?: return null
         if (first.code == 429) {
-            val retryMs = runCatching {
-                first.header("Retry-After")?.trim()?.toLongOrNull()?.coerceIn(1L, 3L)?.times(1000L)
-            }.getOrNull() ?: 1200L
+            val retryMs = (first.header("Retry-After")?.trim()?.toLongOrNull()?.coerceIn(1L, 3L) ?: 1L) * 1000L
             first.close()
-            try { Thread.sleep(retryMs) } catch (_: Throwable) { }
-            return exec(withRange = false, reqHeaders = headers)
-        }
-        if (first.code == 416 || first.code == 405 || first.code == 403) {
-            val was403 = first.code == 403
-            first.close()
-            val second = exec(withRange = false, reqHeaders = headers) ?: return null
-            if (was403 && second.code == 403 &&
-                headers.keys.any { it.equals("Referer", ignoreCase = true) || it.equals("Origin", ignoreCase = true) }
-            ) {
-                second.close()
-                val stripped = headers.filterKeys {
-                    !it.equals("Referer", ignoreCase = true) && !it.equals("Origin", ignoreCase = true)
-                }
-                return exec(withRange = false, reqHeaders = stripped)
+            if (System.currentTimeMillis() + retryMs + 500L < deadline) {
+                try { Thread.sleep(retryMs) } catch (_: Throwable) { }
+                return exec(withRange = false)
             }
-            return second
+            return null
+        }
+        if (allowRange && (first.code == 416 || first.code == 405 || first.code == 403)) {
+            first.close()
+            return exec(withRange = false)
         }
         return first
     }
 
-    /** Finds the media-looking URLs inside a wrapper page's head and ranks them
-     *  (m3u8 > mpd > direct video > player paths) so the walk follows the most
-     *  promising one first. */
+    /** Finds the media-looking URLs inside a wrapper/embed page's head (including
+     *  JSON-escaped https:\/\/... and protocol-relative //cdn... URLs) and
+     *  ranks them (m3u8 > mpd > direct video > player paths). */
     private fun candidates(head: String, pageUrl: String): List<String> {
-        val normalizedHead = head
-            .replace("\/", "/")
-            .replace("\u002F", "/", ignoreCase = true)
-            .replace("\u0026", "&", ignoreCase = true)
+        val normalized = head
+            .replace("""\/""", "/")
+            .replace("""\u002F""", "/", ignoreCase = true)
+            .replace("""\u0026""", "&", ignoreCase = true)
             .replace("&amp;", "&")
+        val scheme = if (pageUrl.startsWith("http://", ignoreCase = true)) "http:" else "https:"
         val scored = LinkedHashMap<String, Int>()
-        for (m in tokenRe.findAll(normalizedHead)) {
-            val u = m.value.trimEnd(')', ']', '}', ',', ';', '.', '"', '\'')
-            if (!u.startsWith("http")) continue
-            if (u == pageUrl) continue
+        fun consider(raw: String) {
+            val u = raw.trimEnd(')', ']', '}', ',', ';', '.', '"', '\'', 92.toChar())
+            if (!u.startsWith("http://") && !u.startsWith("https://")) return
+            if (u == pageUrl) return
             val lower = u.lowercase()
+            val path = lower.substringBefore('?').substringBefore('#')
+            if (path.endsWith(".css") || path.endsWith(".js") || path.endsWith(".png") ||
+                path.endsWith(".jpg") || path.endsWith(".jpeg") || path.endsWith(".webp") ||
+                path.endsWith(".gif") || path.endsWith(".svg") || path.endsWith(".ico") ||
+                path.endsWith(".woff") || path.endsWith(".woff2") ||
+                "w3.org" in lower || "schema.org" in lower || "googletagmanager" in lower ||
+                "doubleclick" in lower || "googleapis.com/css" in lower
+            ) return
             val score = when {
                 "m3u8" in lower -> 100
                 "mpd" in lower || "manifest" in lower -> 90
@@ -509,6 +588,13 @@ object StreamProbe {
                 else -> 10
             }
             if (score >= 40) scored.putIfAbsent(u, score)
+        }
+        for (m in tokenRe.findAll(normalized)) {
+            consider(m.value)
+        }
+        val protoRelRe = Regex("""["'](//[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/[^\s"'<>\\]+)["']""")
+        for (m in protoRelRe.findAll(normalized)) {
+            consider(scheme + m.groupValues[1])
         }
         return scored.entries.sortedByDescending { it.value }.take(CANDIDATE_MAX).map { it.key }
     }
