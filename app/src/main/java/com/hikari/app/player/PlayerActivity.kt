@@ -10569,11 +10569,9 @@ class PlayerActivity : ComponentActivity() {
                         selected = isSelectedRow(i),
                         onPlay = {
                             if (forDownload) {
-                                startChoicePending = false
                                 serverPickActed = true
                                 currentIndex = i
                                 pickedByUser = true
-                                dialog.dismiss()
                                 showDownloadDialog()
                             } else if (shouldPlayTap(i)) {
                                 startChoicePending = false
@@ -10595,11 +10593,9 @@ class PlayerActivity : ComponentActivity() {
                             }
                         },
                         onDownload = {
-                            startChoicePending = false
                             serverPickActed = true
                             currentIndex = i
                             pickedByUser = true
-                            dialog.dismiss()
                             showDownloadDialog()
                         },
                         onExternal = {
@@ -11726,11 +11722,9 @@ class PlayerActivity : ComponentActivity() {
 
         val onPlay: (Int) -> Unit = { i ->
             if (forDownload) {
-                startChoicePending = false
                 serverPickActed = true
                 currentIndex = i
                 pickedByUser = true
-                dialog.dismiss()
                 showDownloadDialog()
             } else if (shouldPlayTap(i)) {
                 startChoicePending = false
@@ -11751,11 +11745,9 @@ class PlayerActivity : ComponentActivity() {
             }
         }
         val onDownload: (Int) -> Unit = { i ->
-            startChoicePending = false
             serverPickActed = true
             currentIndex = i
             pickedByUser = true
-            dialog.dismiss()
             showDownloadDialog()
         }
         val onExternal: (Int) -> Unit = ext@{ i ->
@@ -20361,12 +20353,6 @@ class PlayerActivity : ComponentActivity() {
     private fun withKnownHotlinkReferer(url: String, h: Map<String, String>): Map<String, String> {
         if (h.keys.any { it.equals("Referer", ignoreCase = true) }) return h
         if (url.contains("fastream", ignoreCase = true)) return h + ("Referer" to "https://fastream.to")
-        if (url.contains("hakunaymatata.com", ignoreCase = true)) {
-            return h + mapOf(
-                "Referer" to "https://vidlink.pro/",
-                "Origin" to "https://vidlink.pro",
-            )
-        }
         return h
     }
 
@@ -21368,9 +21354,8 @@ class PlayerActivity : ComponentActivity() {
      *  hands the user back to the screen they came from. A no-op for the
      *  in-player Download button, where playback is running. */
     private fun leaveAfterDownloadPick() {
-        if (!downloadPickMode) return
-        downloadPickMode = false
-        window?.decorView?.postDelayed({ if (!isFinishing && !isDestroyed) finish() }, 1200L)
+        // Keep the server page open instead of closing PlayerActivity and returning
+        // to the video detail page; the user leaves only when pressing Back on the server page.
     }
 
     /**
@@ -21452,10 +21437,7 @@ class PlayerActivity : ComponentActivity() {
     }
     private fun openInExternalManager() {
         val rawSrc = sources.getOrNull(currentIndex)
-        if (rawSrc == null || rawSrc.url.isBlank() || rawSrc.isTorrent || rawSrc.torrentStream) {
-            leaveAfterDownloadPick()
-            return
-        }
+        if (rawSrc == null || rawSrc.url.isBlank()) return
         lifecycleScope.launch {
             class ExternalPrep(
                 val src: PlayerSource,
@@ -21513,6 +21495,20 @@ class PlayerActivity : ComponentActivity() {
                     return out
                 }
 
+                val candHost = runCatching { java.net.URI(candidateUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+                if (candHost.endsWith("hakunaymatata.com") && !isM3u8) {
+                    val cleanNoRef = baseHeaders.filterKeys {
+                        !it.equals("Referer", ignoreCase = true) && !it.equals("Origin", ignoreCase = true)
+                    }
+                    return@withContext ExternalPrep(
+                        rawSrc.copy(url = candidateUrl, isM3u8 = false),
+                        cleanNoRef,
+                        contentType = "video/mp4",
+                        dnsFailed = false,
+                        htmlTrap = false,
+                    )
+                }
+
                 try {
                     val reqB = okhttp3.Request.Builder().url(candidateUrl)
                     if (!isM3u8) reqB.header("Range", "bytes=0-1023")
@@ -21528,7 +21524,11 @@ class PlayerActivity : ComponentActivity() {
                         if (contentType.contains("mpegurl") || finalUrl.contains(".m3u8", true)) {
                             isM3u8 = true
                         }
-                        if (contentType.contains("text/html")) {
+                        if (code == 429) {
+                            chosenHeaders = chosenHeaders.filterKeys {
+                                !it.equals("Referer", ignoreCase = true) && !it.equals("Origin", ignoreCase = true)
+                            }
+                        } else if (contentType.contains("text/html")) {
                             val snippet = runCatching {
                                 resp.peekBody(2048L).string()
                             }.getOrDefault("")
@@ -21666,6 +21666,24 @@ class PlayerActivity : ComponentActivity() {
                     }
                 }
 
+                if (htmlTrap && !dnsFailed) {
+                    val probed = runCatching {
+                        withTimeoutOrNull(10_000L) {
+                            StreamProbe.resolve(finalUrl, chosenHeaders)
+                        }
+                    }.getOrNull()
+                    if (probed != null && probed.url.isNotBlank() && probed.url != finalUrl) {
+                        finalUrl = probed.url
+                        isM3u8 = probed.mime == MimeTypes.APPLICATION_M3U8 || finalUrl.contains(".m3u8", true)
+                        if (!probed.referer.isNullOrBlank()) {
+                            chosenHeaders = LinkedHashMap<String, String>(chosenHeaders).apply {
+                                put("Referer", probed.referer)
+                            }
+                        }
+                        htmlTrap = false
+                    }
+                }
+
                 val updatedSrc = rawSrc.copy(
                     url = finalUrl,
                     isM3u8 = isM3u8,
@@ -21673,27 +21691,9 @@ class PlayerActivity : ComponentActivity() {
                 ExternalPrep(updatedSrc, chosenHeaders, contentType, dnsFailed, htmlTrap)
             }
 
-            if (prep.dnsFailed) {
-                com.hikari.app.data.ServerRanker.recordFailure(rawSrc.providerId, rawSrc.name, rawSrc.url, weight = 1.5f)
-                Toast.makeText(
-                    this@PlayerActivity,
-                    I18n.t("Host could not be resolved for 1DM — try the built-in downloader or another server."),
-                    Toast.LENGTH_LONG,
-                ).show()
-                leaveAfterDownloadPick()
-                return@launch
+            if (!prep.dnsFailed && !prep.htmlTrap) {
+                com.hikari.app.data.ServerRanker.recordSuccess(rawSrc.providerId, rawSrc.name, prep.src.url, startupMs = 1_500L, weight = 0.85f)
             }
-            if (prep.htmlTrap) {
-                com.hikari.app.data.ServerRanker.recordFailure(rawSrc.providerId, rawSrc.name, rawSrc.url, weight = 1.5f)
-                Toast.makeText(
-                    this@PlayerActivity,
-                    I18n.t("This server returned a webpage instead of a direct file — use the built-in downloader."),
-                    Toast.LENGTH_LONG,
-                ).show()
-                leaveAfterDownloadPick()
-                return@launch
-            }
-            com.hikari.app.data.ServerRanker.recordSuccess(rawSrc.providerId, rawSrc.name, prep.src.url, startupMs = 1_500L, weight = 0.85f)
             launchExternalManagerWithHeaders(prep.src, prep.headers)
         }
     }
