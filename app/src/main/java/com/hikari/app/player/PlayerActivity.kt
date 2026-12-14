@@ -16465,7 +16465,23 @@ class PlayerActivity : ComponentActivity() {
             2 -> if (mandatoryRef2) baseHeaders.filterKeys { it.equals("Referer", ignoreCase = true) || it.equals("User-Agent", ignoreCase = true) } else emptyMap()
             else -> baseHeaders
         }
-        val ua = uaFor(sourceHeaders)
+        val isHakunaPlayback = runCatching {
+            java.net.URI(src.url).host?.lowercase()?.endsWith("hakunaymatata.com") == true
+        }.getOrDefault(false)
+        val ua = if (isHakunaPlayback && !isCs3Source) exoPlayerUa else uaFor(sourceHeaders)
+        // Strip User-Agent from defaultRequestProperties when we override UA (e.g. hakunaymatata.com
+        // or uaVariant == 1), because Media3 OkHttpDataSource lets defaultRequestProperties overwrite
+        // setUserAgent(ua). Also strip Referer/Origin on non-CS3 hakunaymatata.com to match the
+        // built-in downloader profile that avoids HTTP 429.
+        val effectivePlayHeaders = when {
+            isHakunaPlayback && !isCs3Source -> sourceHeaders.filterKeys {
+                !it.equals("User-Agent", ignoreCase = true) &&
+                    !it.equals("Referer", ignoreCase = true) &&
+                    !it.equals("Origin", ignoreCase = true)
+            }
+            uaVariant == 1 -> sourceHeaders.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+            else -> sourceHeaders
+        }
         // CloudStream parity for CloudStream sources (CS3-only): play through
         // CloudStream's OWN shared client (MainActivityKt.getApp().baseClient —
         // the exact client extraction used, same cookies/TLS/profile), plus
@@ -16486,6 +16502,9 @@ class PlayerActivity : ComponentActivity() {
         var playbackClient = when {
             isCs3Source -> com.hikari.app.cs3.Cs3MainApiProvider.cs3BaseClient()
             isLoopbackUrl -> PlayerHttp.loopbackClient
+            isHakunaPlayback -> client.newBuilder()
+                .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+                .build()
             else -> client
         }
         if (isCs3Source) {
@@ -16500,7 +16519,7 @@ class PlayerActivity : ComponentActivity() {
         // network sources keep the header-aware OkHttp factory.
         val networkFactory: DataSource.Factory = OkHttpDataSource.Factory(playbackClient)
             .setUserAgent(ua)
-            .setDefaultRequestProperties(sourceHeaders)
+            .setDefaultRequestProperties(effectivePlayHeaders)
         // DefaultDataSource sits IN FRONT of the OkHttp factory, and that is
         // what makes the provider subtitles work at all: they are handed to
         // ExoPlayer as local (file://) URIs, and OkHttpDataSource alone only
