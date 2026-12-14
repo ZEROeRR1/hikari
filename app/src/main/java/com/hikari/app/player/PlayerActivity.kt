@@ -10139,6 +10139,17 @@ class PlayerActivity : ComponentActivity() {
         // tap: nothing plays, and the pick starts the download instead (see
         // [downloadPickMode]).
         if (sources.isEmpty() && !startMode) return
+        // Clear any loading cover poster underneath so the server search page is pure solid black.
+        loadingBackdrop?.apply {
+            setImageDrawable(null)
+            visibility = View.GONE
+        }
+        loadingCardPoster?.apply {
+            setImageDrawable(null)
+            visibility = View.GONE
+        }
+        loadingGlow?.visibility = View.GONE
+        loadingBanner?.setBackgroundColor(android.graphics.Color.BLACK)
         // Opening the source list — or being handed it on play — means the user
         // is asking for servers, so the background sweep is released right here
         // and not only on the first frame. A held sweep is invisible on the
@@ -11281,8 +11292,13 @@ class PlayerActivity : ComponentActivity() {
             ghostPanel = true,
             centered = verticalSheet,
         )
-        dialog.window?.setBackgroundDrawable(ColorDrawable(android.graphics.Color.BLACK))
-        dialog.window?.decorView?.setBackgroundColor(android.graphics.Color.BLACK)
+        dialog.window?.apply {
+            clearFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+            setDimAmount(1.0f)
+            setBackgroundDrawable(ColorDrawable(android.graphics.Color.BLACK))
+            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
+            decorView.setBackgroundColor(android.graphics.Color.BLACK)
+        }
         // The dialog is on screen from here: converge the list on the live
         // session one more time, on the window's own message queue. The open
         // path above rebuilt while the views were still unattached, and any
@@ -21355,6 +21371,45 @@ class PlayerActivity : ComponentActivity() {
         // rather than leaving them on a player that is playing nothing.
         leaveAfterDownloadPick()
     }
+    private class ExternalHlsVariant(
+        val height: Int,
+        val bandwidth: Long,
+        val url: String,
+    )
+
+    private fun parseExternalMuxedHlsVariants(masterText: String, baseUrl: String): List<ExternalHlsVariant> {
+        if (!masterText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) return emptyList()
+        // If separate audio renditions exist, keep master.m3u8 so 1DM+ can mux video + audio itself.
+        if (RE_HLS_SEPARATE_AUDIO.containsMatchIn(masterText)) return emptyList()
+        val lines = masterText.lines()
+        val out = ArrayList<ExternalHlsVariant>()
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i].trim()
+            if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                val bw = RE_HLS_BANDWIDTH.find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                val height = RE_HLS_RESOLUTION.find(line)?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+                var j = i + 1
+                while (j < lines.size) {
+                    val cand = lines[j].trim()
+                    if (cand.isNotEmpty() && !cand.startsWith("#")) {
+                        val abs = runCatching { java.net.URI(baseUrl).resolve(cand).toString() }.getOrNull()
+                        if (!abs.isNullOrBlank()) {
+                            out.add(ExternalHlsVariant(height, bw, abs))
+                        }
+                        i = j
+                        break
+                    }
+                    j++
+                }
+            }
+            i++
+        }
+        return out
+            .distinctBy { it.url }
+            .sortedWith(compareByDescending<ExternalHlsVariant> { it.height }.thenByDescending { it.bandwidth })
+    }
+
     private fun openInExternalManager() {
         val rawSrc = sources.getOrNull(currentIndex)
         if (rawSrc == null || rawSrc.url.isBlank()) return
@@ -21362,30 +21417,18 @@ class PlayerActivity : ComponentActivity() {
         val isM3u8 = rawSrc.isM3u8 ||
             normUrl.substringBefore('?').substringBefore('#').lowercase().endsWith(".m3u8") ||
             normUrl.contains(".m3u8", ignoreCase = true)
+        val isHakunaDirect = runCatching {
+            android.net.Uri.parse(normUrl).host?.lowercase()?.endsWith("hakunaymatata.com") == true
+        }.getOrDefault(false) && !isM3u8
+
+        // Match DownloadEngine's exact header profile: keep rawSrc.headers verbatim (preserving
+        // required embed Referers like VidHidePro) without inventing mismatched Origin/Referer.
         val headers = LinkedHashMap<String, String>().apply {
             putAll(withKnownHotlinkReferer(normUrl, sanitizeHeaders(rawSrc.headers)))
-            val isHakunaDirect = runCatching {
-                android.net.Uri.parse(normUrl).host?.lowercase()?.endsWith("hakunaymatata.com") == true
-            }.getOrDefault(false) && !isM3u8
             if (isHakunaDirect) {
                 keys.removeAll { it.equals("User-Agent", ignoreCase = true) }
-            } else {
-                if (keys.none { it.equals("User-Agent", ignoreCase = true) }) {
-                    put("User-Agent", Http.UA)
-                }
-                // Provide a clean Referer/Origin for m3u8/HLS links when missing so 1DM can
-                // extract and fetch all playlist variants and segments without 403/400.
-                if (isM3u8 && none { it.key.equals("Referer", ignoreCase = true) }) {
-                    runCatching { android.net.Uri.parse(normUrl) }.getOrNull()?.let { u ->
-                        val scheme = u.scheme?.takeIf { it.isNotBlank() } ?: "https"
-                        val host = u.host?.takeIf { it.isNotBlank() }
-                        if (host != null) {
-                            val origin = "$scheme://$host"
-                            put("Referer", "$origin/")
-                            putIfAbsent("Origin", origin)
-                        }
-                    }
-                }
+            } else if (keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                put("User-Agent", Http.UA)
             }
             if (keys.none { it.equals("Cookie", ignoreCase = true) }) {
                 runCatching {
@@ -21393,7 +21436,129 @@ class PlayerActivity : ComponentActivity() {
                 }.getOrNull()?.let { ck -> put("Cookie", ck) }
             }
         }
-        launchExternalManagerWithHeaders(rawSrc.copy(url = normUrl, isM3u8 = isM3u8), headers)
+
+        if (!isM3u8) {
+            launchExternalManagerWithHeaders(rawSrc.copy(url = normUrl, isM3u8 = false), headers)
+            return
+        }
+
+        // For HLS (.m3u8) streams: resolve master.m3u8 to its muxed child media playlist (e.g.
+        // index-f2-v1-a1.m3u8) using the exact same PlayerHttp.client + headers as DownloadEngine.
+        // Handing the child playlist directly to 1DM+ prevents 1DM+ from overwriting Referer with
+        // ".../master.m3u8" (which triggers 403 Forbidden on hotlink-checked hosts like VidHidePro).
+        val progress = showGlassProgress(
+            I18n.t("External manager"),
+            I18n.t("Preparing stream link for 1DM\u2026"),
+            cancelable = true,
+        )
+        var cancelled = false
+        progress.setOnCancelListener { cancelled = true }
+
+        lifecycleScope.launch {
+            val resolved = withContext(Dispatchers.IO) {
+                fun mergeRespCookies(resp: okhttp3.Response, base: Map<String, String>): Map<String, String> {
+                    val setCookies = resp.headers("Set-Cookie")
+                        .mapNotNull { it.substringBefore(';').trim().takeIf { c -> c.contains('=') } }
+                    if (setCookies.isEmpty()) return base
+                    val mergedH = LinkedHashMap<String, String>(base)
+                    val ckKey = mergedH.keys.firstOrNull { it.equals("Cookie", ignoreCase = true) } ?: "Cookie"
+                    val existing = mergedH[ckKey].orEmpty()
+                    mergedH[ckKey] = (existing.split(';').map { it.trim() }.filter { it.isNotEmpty() } + setCookies)
+                        .distinctBy { it.substringBefore('=') }
+                        .joinToString("; ")
+                    return mergedH
+                }
+
+                fun tryFetch(hdrs: Map<String, String>): Pair<Int, Triple<String, List<ExternalHlsVariant>, Map<String, String>>?> {
+                    return runCatching {
+                        val reqB = okhttp3.Request.Builder().url(normUrl)
+                        hdrs.forEach { (k, v) ->
+                            if (k.isNotBlank() && v.isNotBlank()) reqB.header(k, v)
+                        }
+                        PlayerHttp.client.newCall(reqB.build()).execute().use { resp ->
+                            val code = resp.code
+                            if (!resp.isSuccessful && code != 206) return@use code to null
+                            val landed = resp.request.url.toString().ifBlank { normUrl }
+                            val body = resp.peekBody(262_144L).string()
+                            val mergedH = mergeRespCookies(resp, hdrs)
+                            code to Triple(landed, parseExternalMuxedHlsVariants(body, landed), mergedH)
+                        }
+                    }.getOrDefault(0 to null)
+                }
+
+                // Pass 1: exact DownloadEngine headers (verbatim src.headers + UA).
+                val (code1, hit1) = tryFetch(headers)
+                if (hit1 != null) return@withContext hit1
+
+                // Pass 2: on 401/403, try self-origin Referer/Origin if not already matching.
+                if (code1 == 401 || code1 == 403) {
+                    val parsed = runCatching { android.net.Uri.parse(normUrl) }.getOrNull()
+                    val scheme = parsed?.scheme?.takeIf { it.isNotBlank() } ?: "https"
+                    val host = parsed?.host?.takeIf { it.isNotBlank() }
+                    if (host != null) {
+                        val origin = "$scheme://$host"
+                        val curRef = headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value.orEmpty()
+                        if (!curRef.startsWith(origin, ignoreCase = true)) {
+                            val synth = LinkedHashMap<String, String>(headers).apply {
+                                put("Referer", "$origin/")
+                                put("Origin", origin)
+                            }
+                            val (_, hit2) = tryFetch(synth)
+                            if (hit2 != null) return@withContext hit2
+                        }
+                    }
+                    // Pass 3: try bare (User-Agent only, no Referer/Origin).
+                    val bare = headers.filterKeys {
+                        !it.equals("Referer", ignoreCase = true) && !it.equals("Origin", ignoreCase = true)
+                    }
+                    val (_, hit3) = tryFetch(bare)
+                    if (hit3 != null) return@withContext hit3
+                }
+                null
+            }
+            runCatching { progress.dismiss() }
+            if (cancelled || isFinishing || isDestroyed) return@launch
+
+            val finalUrl = resolved?.first ?: normUrl
+            val variants = resolved?.second.orEmpty()
+            val finalHdrs = resolved?.third ?: headers
+
+            if (variants.size > 1) {
+                val options = mutableListOf(
+                    GlassOption(
+                        I18n.t("Highest quality"),
+                        I18n.t("The best this server offers"),
+                        selected = true,
+                    )
+                )
+                variants.forEach { v ->
+                    options.add(
+                        GlassOption(
+                            label = if (v.height > 0) "${v.height}p" else I18n.t("Default quality"),
+                            badge = bitrateBadge(v.bandwidth),
+                        )
+                    )
+                }
+                showGlassMenu(
+                    I18n.t("Choose quality for 1DM"),
+                    options,
+                    hint = I18n.t("Sends the direct playlist with original headers to 1DM."),
+                    iconRes = R.drawable.ic_quality,
+                ) { which ->
+                    val chosen = if (which == 0) variants.first() else variants.getOrNull(which - 1) ?: variants.first()
+                    launchExternalManagerWithHeaders(
+                        rawSrc.copy(url = chosen.url, isM3u8 = true),
+                        finalHdrs,
+                    )
+                }
+            } else {
+                val targetUrl = variants.firstOrNull()?.url ?: finalUrl
+                launchExternalManagerWithHeaders(
+                    rawSrc.copy(url = targetUrl, isM3u8 = true),
+                    finalHdrs,
+                )
+            }
+        }
     }
 
     private fun launchExternalManagerWithHeaders(src: PlayerSource, headers: Map<String, String>) {
@@ -21420,7 +21585,7 @@ class PlayerActivity : ComponentActivity() {
                 append(playingTitle.ifBlank { "video" })
                 val ep = episodeLabel()
                 if (ep.isNotBlank()) append(" - ").append(ep)
-            }.replace(Regex("[\\\\/:*?\"<>|]"), " ").trim().take(80)
+            }.replace(RE_FILENAME_UNSAFE, " ").trim().take(80)
             val fileName = if (baseName.isNotBlank() && !baseName.endsWith(".$ext", ignoreCase = true)) {
                 "$baseName.$ext"
             } else {
@@ -21444,13 +21609,10 @@ class PlayerActivity : ComponentActivity() {
 
             val view = android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
                 addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                // Pre-fill filename in 1DM / 1DM+ editor
                 if (fileName.isNotBlank()) {
                     putExtra("extra_filename", fileName)
                     putExtra("title", fileName)
                 }
-                // Explicitly populate 1DM's Referer, User-Agent, and Cookie fields so HLS (.m3u8)
-                // manifests and chunk segments don't get 403 Forbidden.
                 if (!refererVal.isNullOrBlank()) {
                     putExtra("extra_referer", refererVal)
                     putExtra("referer", refererVal)
@@ -21461,19 +21623,17 @@ class PlayerActivity : ComponentActivity() {
                 if (!cookieVal.isNullOrBlank()) {
                     putExtra("extra_cookies", cookieVal)
                 }
-                // Pass full HTTP headers in both Bundle and StringArray forms for 1DM/ADM/external managers
+                // Official 1DM+ Util1DM format: extra_headers as a Bundle of key/value pairs
+                // (plus standard android.media.intent.extra.HTTP_HEADERS Bundle for other managers).
                 if (finalHeaders.isNotEmpty()) {
                     val headerBundle = android.os.Bundle()
-                    val headerLines = ArrayList<String>(finalHeaders.size)
                     finalHeaders.forEach { (k, v) ->
                         if (k.isNotBlank() && v.isNotBlank()) {
                             headerBundle.putString(k, v)
-                            headerLines.add("$k: $v")
                         }
                     }
-                    putExtra("android.media.intent.extra.HTTP_HEADERS", headerBundle)
                     putExtra("extra_headers", headerBundle)
-                    putExtra("headers", headerLines.toTypedArray())
+                    putExtra("android.media.intent.extra.HTTP_HEADERS", headerBundle)
                 }
             }
 
@@ -21495,17 +21655,14 @@ class PlayerActivity : ComponentActivity() {
 
             if (installedIdm != null) {
                 try {
-                    // Launch 1DM+ editor directly
                     view.component = android.content.ComponentName(installedIdm, idmActivity)
                     startActivity(view)
                 } catch (_: Exception) {
-                    // Fallback to package-level intent if activity name ever changes
                     view.component = null
                     view.setPackage(installedIdm)
                     startActivity(view)
                 }
             } else {
-                // Fallback to normal Android chooser if 1DM isn't installed
                 view.addCategory(android.content.Intent.CATEGORY_BROWSABLE)
                 startActivity(android.content.Intent.createChooser(view, fileName.ifBlank { src.url.substringAfterLast("/").take(80) }))
             }
@@ -22342,6 +22499,10 @@ class PlayerActivity : ComponentActivity() {
         private val RE_ROUND_BRACKETS = Regex("\\([^\\)]*\\)")
         private val RE_CHANNEL_TAGS = Regex("\\b(uhd|fhd|hd|hq|hdtc|hdcam|cam|sd|4k|8k|live|tv|channel|plus|\\+|1080p|720p|480p|2160p)\\b")
         private val RE_NON_ALNUM = Regex("[^a-z0-9]+")
+        private val RE_FILENAME_UNSAFE = Regex("""[\\/:*?"<>|]""")
+        private val RE_HLS_SEPARATE_AUDIO = Regex("(?i)#EXT-X-MEDIA:[^\\r\\n]*TYPE=AUDIO[^\\r\\n]*URI=\"[^\"]+\"")
+        private val RE_HLS_BANDWIDTH = Regex("(?i)BANDWIDTH=(\\d+)")
+        private val RE_HLS_RESOLUTION = Regex("(?i)RESOLUTION=(\\d+)x(\\d+)")
     }
 }
 
