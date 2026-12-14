@@ -584,9 +584,8 @@ object DownloadEngine {
         val isVidlinkCdn = host.endsWith("hakunaymatata.com") ||
             task.sourceName.contains("vidlink", ignoreCase = true)
         val effDirectHeaders = if (host.endsWith("hakunaymatata.com")) {
-            LinkedHashMap(headers).apply {
-                putIfAbsent("Referer", "https://vidlink.pro/")
-                putIfAbsent("Origin", "https://vidlink.pro")
+            headers.filterKeys {
+                !it.equals("Referer", ignoreCase = true) && !it.equals("Origin", ignoreCase = true)
             }
         } else {
             headers
@@ -881,6 +880,14 @@ object DownloadEngine {
             }
             if (code == 429) {
                 if (rateAttempts >= 4) throw IOException("HTTP 429")
+                if (rateAttempts == 0) {
+                    effHeaders = effHeaders.filterKeys {
+                        !it.equals("Referer", ignoreCase = true) && !it.equals("Origin", ignoreCase = true)
+                    }
+                } else if (rateAttempts == 1) {
+                    effHeaders = emptyMap()
+                    effUa = REFERENCE_UA
+                }
                 val secs = runCatching { retryAfter?.trim()?.toLongOrNull()?.coerceIn(1, 60) }.getOrNull()
                     ?: minOf((2L shl rateAttempts.coerceAtMost(3)), 10L)
                 rateAttempts++
