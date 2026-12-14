@@ -394,6 +394,21 @@ object StreamProbe {
                 )
                 return null
             }
+            val nextHeaders = if (headers.keys.any { it.equals("Referer", ignoreCase = true) }) {
+                headers
+            } else {
+                val origin = runCatching {
+                    val u = java.net.URI(finalUrl)
+                    val s = u.scheme ?: "https"
+                    val h = u.host ?: return@runCatching null
+                    "$s://$h"
+                }.getOrNull()
+                if (origin != null) {
+                    headers + mapOf("Referer" to "$origin/", "Origin" to origin)
+                } else {
+                    headers
+                }
+            }
             if (depth == 0 && candidates.size > 1) {
                 val pool = Executors.newFixedThreadPool(minOf(candidates.size, FOLLOW_TOP_FANOUT)) { runnable ->
                     Thread(runnable, "hikari-probe").apply { isDaemon = true }
@@ -401,7 +416,7 @@ object StreamProbe {
                 try {
                     val done = ExecutorCompletionService<Resolved?>(pool)
                     candidates.forEach { c ->
-                        done.submit(Callable { follow(c, headers, depth + 1, deadline) })
+                        done.submit(Callable { follow(c, nextHeaders, depth + 1, deadline) })
                     }
                     repeat(candidates.size) {
                         val res = runCatching { done.take().get() }.getOrNull()
@@ -413,7 +428,7 @@ object StreamProbe {
                 return null
             }
             for (c in candidates) {
-                val res = follow(c, headers, depth + 1, deadline)
+                val res = follow(c, nextHeaders, depth + 1, deadline)
                 if (res != null) return res
             }
             return null
@@ -424,11 +439,11 @@ object StreamProbe {
      *  opening bytes; if a strict CDN rejects Range (416/403/405), retries once
      *  without Range. Returns null — never throws — on any failure. */
     private fun get(url: String, headers: Map<String, String>): Response? {
-        fun exec(withRange: Boolean): Response? {
+        fun exec(withRange: Boolean, reqHeaders: Map<String, String>): Response? {
             val b = okhttp3.Request.Builder().url(url)
                 .header("User-Agent", Http.UA)
             if (withRange) b.header("Range", RANGE_BYTES)
-            headers.forEach { (k, v) -> if (!k.equals("Range", ignoreCase = true)) b.header(k, v) }
+            reqHeaders.forEach { (k, v) -> if (!k.equals("Range", ignoreCase = true)) b.header(k, v) }
             val call = client.newCall(b.build())
             activeCalls[call] = true
             callsByUrl.computeIfAbsent(url) { ConcurrentHashMap.newKeySet() }.add(call)
@@ -441,10 +456,29 @@ object StreamProbe {
                 runCatching { callsByUrl[url]?.remove(call) }
             }
         }
-        val first = exec(withRange = true) ?: return null
-        if (first.code == 416 || first.code == 405 || first.code == 403) {
+        val first = exec(withRange = true, reqHeaders = headers) ?: return null
+        if (first.code == 429) {
+            val retryMs = runCatching {
+                first.header("Retry-After")?.trim()?.toLongOrNull()?.coerceIn(1L, 3L)?.times(1000L)
+            }.getOrNull() ?: 1200L
             first.close()
-            return exec(withRange = false)
+            try { Thread.sleep(retryMs) } catch (_: Throwable) { }
+            return exec(withRange = false, reqHeaders = headers)
+        }
+        if (first.code == 416 || first.code == 405 || first.code == 403) {
+            val was403 = first.code == 403
+            first.close()
+            val second = exec(withRange = false, reqHeaders = headers) ?: return null
+            if (was403 && second.code == 403 &&
+                headers.keys.any { it.equals("Referer", ignoreCase = true) || it.equals("Origin", ignoreCase = true) }
+            ) {
+                second.close()
+                val stripped = headers.filterKeys {
+                    !it.equals("Referer", ignoreCase = true) && !it.equals("Origin", ignoreCase = true)
+                }
+                return exec(withRange = false, reqHeaders = stripped)
+            }
+            return second
         }
         return first
     }
@@ -453,8 +487,13 @@ object StreamProbe {
      *  (m3u8 > mpd > direct video > player paths) so the walk follows the most
      *  promising one first. */
     private fun candidates(head: String, pageUrl: String): List<String> {
+        val normalizedHead = head
+            .replace("\/", "/")
+            .replace("\u002F", "/", ignoreCase = true)
+            .replace("\u0026", "&", ignoreCase = true)
+            .replace("&amp;", "&")
         val scored = LinkedHashMap<String, Int>()
-        for (m in tokenRe.findAll(head)) {
+        for (m in tokenRe.findAll(normalizedHead)) {
             val u = m.value.trimEnd(')', ']', '}', ',', ';', '.', '"', '\'')
             if (!u.startsWith("http")) continue
             if (u == pageUrl) continue
