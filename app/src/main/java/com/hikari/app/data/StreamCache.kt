@@ -1,5 +1,6 @@
 package com.hikari.app.data
 
+import com.hikari.app.net.StreamProbe
 import kotlinx.coroutines.CompletableDeferred
 import java.util.concurrent.ConcurrentHashMap
 
@@ -11,6 +12,9 @@ object StreamCache {
      *  of pages should not hold every server list it ever saw in memory. */
     private const val MAX_ENTRIES = 40
 
+    /** Short hard ceiling: signed/tokenized links frequently expire within 2-3 minutes. */
+    const val DEFAULT_TTL_MS = 90_000L
+
     private val entries = ConcurrentHashMap<String, Entry>()
 
     private data class Pending(
@@ -19,23 +23,54 @@ object StreamCache {
     )
 
     /** A provider extraction that has made no hand-off for this long is no longer
-     * allowed to hold every later Play tap hostage. The old coroutine is left
-     * alive and may still publish a result; its deferred is simply detached from
-     * the join slot so a fresh lookup can take over. */
-    private const val INFLIGHT_STALE_MS = 60_000L
+     *  allowed to hold every later Play tap hostage. The old coroutine is left
+     *  alive and may still publish a result; its deferred is simply detached from
+     *  the join slot so a fresh lookup can take over. */
+    private const val INFLIGHT_STALE_MS = 35_000L
 
     private val inflight = ConcurrentHashMap<String, Pending>()
 
-    fun get(key: String): Entry? = entries[key]
+    private fun isUsable(s: StreamSource): Boolean {
+        if (s.isTorrent) return true
+        if (s.url.isBlank()) return false
+        return !ContentRepository.signedExpired(s) && !StreamProbe.knownBad(s.url)
+    }
+
+    fun get(key: String, maxAgeMs: Long = DEFAULT_TTL_MS): Entry? {
+        val e = entries[key] ?: return null
+        if (System.currentTimeMillis() - e.at >= maxAgeMs) {
+            entries.remove(key, e)
+            return null
+        }
+        val alive = e.list.filter(::isUsable)
+        if (alive.isEmpty()) {
+            entries.remove(key, e)
+            return null
+        }
+        return if (alive.size == e.list.size) e else e.copy(list = alive)
+    }
 
     fun put(key: String, list: List<StreamSource>) {
-        if (list.isEmpty()) return
-        entries[key] = Entry(System.currentTimeMillis(), list)
+        val clean = list.filter(::isUsable)
+        if (clean.isEmpty()) return
+        entries[key] = Entry(System.currentTimeMillis(), clean)
         if (entries.size > MAX_ENTRIES) {
             entries.entries
                 .sortedBy { it.value.at }
                 .take(entries.size - MAX_ENTRIES)
                 .forEach { entries.remove(it.key) }
+        }
+    }
+
+    /** Immediately strips a URL proved dead (403/404/410) from every cached list. */
+    fun removeUrl(url: String) {
+        if (url.isBlank()) return
+        for ((k, entry) in entries) {
+            if (entry.list.any { it.url == url }) {
+                val kept = entry.list.filterNot { it.url == url }
+                if (kept.isEmpty()) entries.remove(k, entry)
+                else entries[k] = entry.copy(list = kept)
+            }
         }
     }
 
@@ -76,7 +111,7 @@ object StreamCache {
         inflight.putIfAbsent(key, Pending(deferred, System.currentTimeMillis())) == null
 
     /** Release only the owner that still occupies the slot. An older extraction
-     * may finish after a stale takeover and must never remove the new owner's slot. */
+     *  may finish after a stale takeover and must never remove the new owner's slot. */
     fun release(
         key: String,
         owner: CompletableDeferred<ContentRepository.StreamLookup>? = null,

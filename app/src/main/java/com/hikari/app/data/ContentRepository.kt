@@ -467,25 +467,54 @@ class ContentRepository(private val manager: ProviderManager) {
          *  X-Amz-Date + X-Amz-Expires pair that presigned R2/CDN links carry
          *  (opaque path-token links with no computable expiry are NOT judged
          *  here — a 404 at playback re-extracts them instead of replaying). */
+        private val JWT_TOKEN_RE = Regex("eyJ[A-Za-z0-9_-]{8,}\\.([A-Za-z0-9_-]{8,})\\.[A-Za-z0-9_-]+")
+        private val JWT_EXP_RE = Regex("\"exp\"\\s*:\\s*(\\d{9,13})")
+        private val EXPIRY_PARAM_NAMES = setOf("exp", "expires", "expiry", "expires_at", "validto", "deadline", "e")
+
         fun signedExpired(url: String): Boolean {
+            val now = System.currentTimeMillis()
+            // Proactive 30s safety margin: reject URLs already expired OR about to expire.
+            val cutoff = now + 30_000L
+
+            val jwtMatch = JWT_TOKEN_RE.find(url)
+            if (jwtMatch != null) {
+                val payload = runCatching {
+                    val raw = jwtMatch.groupValues[1]
+                    val padded = raw + "=".repeat((4 - raw.length % 4) % 4)
+                    String(
+                        android.util.Base64.decode(
+                            padded,
+                            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP,
+                        ),
+                        Charsets.UTF_8,
+                    )
+                }.getOrNull()
+                val expDigits = payload?.let { JWT_EXP_RE.find(it)?.groupValues?.get(1) }
+                val expVal = expDigits?.toLongOrNull()
+                if (expVal != null) {
+                    val ms = if (expDigits.length <= 10) expVal * 1000L else expVal
+                    if (ms in 1 until cutoff) return true
+                }
+            }
+
             val q = url.indexOf('?')
             if (q < 0) return false
-            val now = System.currentTimeMillis()
             var amzDate: Long? = null
             var amzExpires: Long? = null
-            for (part in url.substring(q + 1).split('&')) {
+            for (part in url.substring(q + 1).substringBefore('#').split('&')) {
                 val name = part.substringBefore('=').trim().lowercase()
                 val value = part.substringAfter('=', "")
                 if (name == "x-amz-date") { amzDate = parseAmzDate(value.trim()); continue }
                 if (name == "x-amz-expires") { amzExpires = value.trim().toLongOrNull(); continue }
-                if (name != "exp" && name != "expires" && name != "expiry") continue
+                if (name !in EXPIRY_PARAM_NAMES) continue
                 val digits = value.trim().takeWhile { it.isDigit() }
+                if (digits.length < 9) continue
                 val t = digits.toLongOrNull() ?: continue
                 val ms = if (digits.length <= 10) t * 1000L else t
-                if (ms in 1 until now - 60_000L) return true
+                if (ms in 1 until cutoff) return true
             }
             if (amzDate != null && amzExpires != null &&
-                amzExpires > 0 && amzDate + amzExpires * 1000L in 1 until now - 60_000L
+                amzExpires > 0 && amzDate + amzExpires * 1000L in 1 until cutoff
             ) return true
             return false
         }
@@ -969,7 +998,8 @@ class ContentRepository(private val manager: ProviderManager) {
      *  background half of the search, running while the phone is already
      *  decoding video, and cold-loading thirty plugin runtimes at once is what
      *  wedges them. */
-    private val SWEEP_WORKERS = 8
+    private val SWEEP_WORKERS: Int
+        get() = if (com.hikari.app.data.PerfMode.tvDevice || NetTuning.slowConnection) 2 else 3
 
     private val CROSS_EXT_WAVE_START = 12
     /** Ceiling on one wave of repo searches — see [deviceFanOut]. A getter, not
@@ -3033,7 +3063,11 @@ class ContentRepository(private val manager: ProviderManager) {
                 }
                 bumpCrossStatus()
             }
-            var finalResult = result.filterNot { isGarbageUrl(it.url) }
+            var finalResult = result
+                .filterNot {
+                    isGarbageUrl(it.url) ||
+                        (!it.isTorrent && (signedExpired(it) || com.hikari.app.net.StreamProbe.knownBad(it.url)))
+                }
                 .distinctBy { mergeKey(it) }
             // (A bundled yt-dlp engine used to take one last shot at the page
             // here when every provider type came up empty. It was removed in
@@ -3285,13 +3319,13 @@ class ContentRepository(private val manager: ProviderManager) {
         sweep: Sweep,
         snapshot: List<StreamSource>,
     ) {
-        val key = streamsRememberedKey(item, episode)
         val acc = LinkedHashMap<String, StreamSource>()
-        snapshot.forEach { acc[it.identityKey()] = it }
-        streamsRemembered[key]
-            ?.takeIf { System.currentTimeMillis() - it.at < REMEMBERED_STREAMS_TTL_MS }
-            ?.list
-            ?.forEach { acc.putIfAbsent(it.identityKey(), it) }
+        snapshot
+            .filterNot {
+                isGarbageUrl(it.url) ||
+                    (!it.isTorrent && (signedExpired(it) || com.hikari.app.net.StreamProbe.knownBad(it.url)))
+            }
+            .forEach { acc[it.identityKey()] = it }
         sweep.current = acc.values.toList()
         var lastEmitted = acc.size
         val budget = SWEEP_BUDGET_MS
@@ -3307,7 +3341,6 @@ class ContentRepository(private val manager: ProviderManager) {
             lastEmitted = list.size
             sweep.current = list
             sweep.lastProgressAt = System.currentTimeMillis()
-            streamsRemembered[key] = RememberedStreams(list, System.currentTimeMillis())
             for (s in sweep.sinks) cancellableCatching { s(list) }
         }
 
