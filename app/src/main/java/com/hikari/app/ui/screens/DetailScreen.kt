@@ -1538,7 +1538,10 @@ class DetailViewModel(app: Application) : AndroidViewModel(app) {
                 // computable expiry are handled at playback — a 404 there
                 // re-extracts instead of replaying.)
                 val scoped = repo.filterToScope(item, cached.list)
-                    .filterNot { com.hikari.app.data.ContentRepository.signedExpired(it) }
+                    .filterNot {
+                        !it.isTorrent && (com.hikari.app.data.ContentRepository.signedExpired(it) ||
+                            StreamProbe.knownBad(it.url))
+                    }
                 if (scoped.isEmpty()) {
                     com.hikari.app.data.Logs.log(
                         "Search",
@@ -1559,12 +1562,6 @@ class DetailViewModel(app: Application) : AndroidViewModel(app) {
                 "cache " + (if (force) "forced" else if (cached.list.isEmpty()) "empty" else "stale") +
                     " \"${item.title}\" — re-extracting",
             )
-            if (cached.list.isNotEmpty()) {
-                // Interim paint while the fresh pass runs: live links only.
-                // Expired signed ones 404 on tap, so they stay out even here.
-                val live = cached.list.filterNot { com.hikari.app.data.ContentRepository.signedExpired(it) }
-                if (live.isNotEmpty()) onProgress?.invoke(live)
-            }
         }
         if (!force) {
             val recent = repo.recentlyFoundStreams(item, ep)
@@ -1648,17 +1645,17 @@ class DetailViewModel(app: Application) : AndroidViewModel(app) {
                 repo.streamsForOutcome(item, ep, feed, onOriginSettled, originOnly)
             }
             val result = lookup.servers
+            val liveFresh = _liveStreams.value.filterNot {
+                !it.isTorrent && (com.hikari.app.data.ContentRepository.signedExpired(it) ||
+                    StreamProbe.knownBad(it.url))
+            }
             if (result.isEmpty() && !lookup.complete) {
-                val partial = cached?.list?.takeIf { it.isNotEmpty() }?.let { repo.filterToScope(item, it) }?.takeIf { it.isNotEmpty() }
-                    ?: _liveStreams.value.takeIf { it.isNotEmpty() }
-                    ?: emptyList()
-                val early = StreamLookup(partial, complete = false)
+                val early = StreamLookup(liveFresh, complete = false)
                 deferred.complete(early)
                 return early
             }
             if (result.isEmpty()) {
-                val fallback = cached?.list?.takeIf { it.isNotEmpty() }?.let { repo.filterToScope(item, it) }?.takeIf { it.isNotEmpty() }
-                    ?: _liveStreams.value.takeIf { it.isNotEmpty() }
+                val fallback = liveFresh.takeIf { it.isNotEmpty() }
                 if (fallback != null) {
                     recordOutcome(fallback, item)
                     val answered = StreamLookup(fallback, complete = true)
@@ -1850,7 +1847,7 @@ private const val SWEEP_WATCH_CAP_MS = 5 * 60 * 1000L
 private const val STREAMS_QUIET_MS = 12_000L
 
 
-private const val STREAM_CACHE_TTL_MS = 300_000L
+private const val STREAM_CACHE_TTL_MS = 90_000L
 
 /** How long a Play tap made while episodes are still loading waits for the
  *  episode list before falling back to a movie-style search. The player is
@@ -2440,34 +2437,6 @@ fun DetailScreen(
         if (launchPlayer(emptyList<StreamSource>(), ep, sid, startPos, wantsDownload)) {
             launched.set(true)
         }
-        app.appScope.launch {
-            if (narrowTo != null) return@launch
-            runCatching {
-                val warmType = (vm.meta.value ?: m)?.type?.name ?: type.name
-                val epSuffix = "|${mediaId}|${ep?.id.orEmpty()}"
-                val warmKey = "${livePid}|$warmType$epSuffix"
-                val allSaved = runCatching { app.store.lastSourcesFlow().first() }.getOrDefault(emptyMap())
-                val last = allSaved[warmKey]
-                    ?: allSaved.entries.firstOrNull { it.key.endsWith(epSuffix) }?.value
-                val warmUrl = last?.url.orEmpty()
-                if (warmUrl.isNotBlank() && !warmUrl.startsWith("javascript:", true) &&
-                    !com.hikari.app.net.StreamProbe.knownBad(warmUrl) &&
-                    !com.hikari.app.data.ContentRepository.signedExpired(warmUrl)
-                ) {
-                    StreamsLive.append(
-                        sid,
-                        listOf(
-                            StreamSource(
-                                name = last?.name?.ifBlank { "Last used server" } ?: "Last used server",
-                                url = warmUrl,
-                                providerId = livePid,
-                                providerName = providers.firstOrNull { it.config.id == livePid }?.config?.name.orEmpty(),
-                            )
-                        )
-                    )
-                }
-            }
-        }
         var found: List<StreamSource> = emptyList()
         var lookupComplete = false
         // Set when the search threw: shown instead of a false "found nothing".
@@ -2479,6 +2448,8 @@ fun DetailScreen(
         val playableEvery = { list: List<StreamSource> ->
             val basic = list.filter { s ->
                 s.ytId == null && !s.externalUrl && (s.url.isNotBlank() || s.isTorrent) &&
+                    (s.isTorrent || (!com.hikari.app.data.ContentRepository.signedExpired(s) &&
+                        !StreamProbe.knownBad(s.url))) &&
                     (narrowTo == null || s.providerId.isBlank() || s.providerId == narrowTo)
             }
             val filtered = if (!exclude4k && !excludeCam && !exclude3d) {
@@ -2540,44 +2511,13 @@ fun DetailScreen(
                     onUi { selectedEp = epForSearch }
                     StreamsLive.setEpisode(sid, epForSearch)
                 }
-                val epSuffix = "|$mediaId|${epForSearch?.id.orEmpty()}"
-                val historyKey = "${livePid}|${(vm.meta.value ?: m)?.type?.name ?: type.name}$epSuffix"
-                val allSavedForOrder = runCatching { app.store.lastSourcesFlow().first() }.getOrDefault(emptyMap())
-                val last = allSavedForOrder[historyKey]
-                    ?: allSavedForOrder.entries.firstOrNull { it.key.endsWith(epSuffix) }?.value
-                val prefUrl = last?.url.orEmpty()
-                val prefName = last?.name.orEmpty()
-                val preferredIndex = { list: List<StreamSource> ->
-                    if (prefUrl.isBlank() && prefName.isBlank()) -1
-                    else list.indexOfFirst { s ->
-                        (prefUrl.isNotBlank() && s.url == prefUrl) ||
-                            (prefName.isNotBlank() && s.name.equals(prefName, ignoreCase = true))
-                    }
-                }
-                // The order of the list the player is handed decides what it
-                // PLAYS, not just what it shows: the player starts on the row its
-                // own start-index rule picks and walks the list top-down when a
-                // server dies. Two rules, in this order:
-                //
-                //  1. the ORIGIN's own servers first — the extension the user
-                //     opened this title from is the one whose link they asked
-                //     for. This used to be pure arrival order, so whichever
-                //     extension answered fastest won the top row: for a title on
-                //     a Chinese .hiki repo, an adult tube repo that echoes the
-                //     query back into its page titles arrived in a second, sat
-                //     above the origin's own link, and got played (the reported
-                //     "it selected XFree and played the wrong video instead of
-                //     the MRDS server");
-                //  2. then the remembered server (a replay continues on the one
-                //     that worked — see [preferredIndex]), then everything else
-                //     in arrival order.
+                // Always order fresh live links: origin's own servers first,
+                // then all remaining servers in ranked/arrival order (never pin
+                // stale saved URLs from previous sessions).
                 val ordered = { list: List<StreamSource> ->
                     val originPid = m?.providerId ?: providerId
-                    val pref = preferredIndex(list)
                     val placed = HashSet<Int>()
                     val out = ArrayList<StreamSource>(list.size)
-                    // Put the last working server at the very top, followed by origin and all other servers.
-                    if (pref >= 0 && placed.add(pref)) out += list[pref]
                     list.forEachIndexed { i, s ->
                         if (s.providerId == originPid && placed.add(i)) {
                             out += s
@@ -2716,6 +2656,7 @@ fun DetailScreen(
                     val lookup = withTimeoutOrNull(left) {
                         vm.getStreamsLookup(
                             episode = epForSearch,
+                            force = (attempts == 0),
                             onOriginSettled = { StreamsLive.settleOrigin(sid) },
                         )
                     } ?: break
