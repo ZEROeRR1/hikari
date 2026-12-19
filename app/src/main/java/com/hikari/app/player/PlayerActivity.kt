@@ -1350,7 +1350,7 @@ class PlayerActivity : ComponentActivity() {
      */
     private fun releaseSweepThrottled() {
         val id = liveSessionId ?: return
-        val delayMs = if (com.hikari.app.data.PerfMode.tvDevice) 20_000L else 4_000L
+        val delayMs = if (com.hikari.app.data.PerfMode.tvDevice) 20_000L else 10_000L
         sweepReleaseTask?.let { bufferingWatchdog.removeCallbacks(it) }
         sweepReleaseTask = Runnable { StreamsLive.releaseSweep(liveSessionId) }
         bufferingWatchdog.postDelayed(sweepReleaseTask!!, delayMs)
@@ -3497,6 +3497,10 @@ class PlayerActivity : ComponentActivity() {
             // + file index (two files of one pack share the hash but are
             // different videos), so keying on url alone would collapse every
             // torrent source into a single row.
+            .filter {
+                it.local || it.isTorrent ||
+                    (!ContentRepository.signedExpired(it.url) && !StreamProbe.knownBad(it.url))
+            }
             .distinctBy { it.identityKey() }
             // The provider the user opened this title from goes to the FRONT, so
             // the server playback starts on (and the top of "Select server") is
@@ -3702,7 +3706,11 @@ class PlayerActivity : ComponentActivity() {
                             if (current.isNotEmpty()) {
                                 val have = sources.mapTo(HashSet()) { it.identityKey() }
                                 val fresh = current.mapNotNull { runCatching { it.toPlayerSource() }.getOrNull() }
-                                    .filter { it.identityKey() !in have }
+                                    .filter {
+                                        it.identityKey() !in have &&
+                                            (it.isTorrent || (!ContentRepository.signedExpired(it.url) &&
+                                                !StreamProbe.knownBad(it.url)))
+                                    }
                                 if (fresh.isNotEmpty()) {
                                     sources = sources + fresh
                                     notifySourcesChanged()
@@ -3782,7 +3790,11 @@ class PlayerActivity : ComponentActivity() {
                     val have = sources.map { it.identityKey() }.toHashSet()
                     val fresh = incoming
                         .mapNotNull { runCatching { it.toPlayerSource() }.getOrNull() }
-                        .filter { it.identityKey() !in have }
+                        .filter {
+                            it.identityKey() !in have &&
+                                (it.isTorrent || (!ContentRepository.signedExpired(it.url) &&
+                                    !StreamProbe.knownBad(it.url)))
+                        }
                     if (fresh.isEmpty()) return@collect
                     sources = sources + fresh
                     notifySourcesChanged()
@@ -3873,43 +3885,28 @@ class PlayerActivity : ComponentActivity() {
         if (sources.isNotEmpty() || liveId != null) startOrAsk()
     }
 
-    /** Index of the server the user last played this video with — matched by
-     *  URL first (same link across runs), then by server name (signed/tokenized
-     *  URLs that differ per run) — or 0 when nothing is remembered. */
+    /** True when [this] source is alive, untried, non-expired, and not on a dead mirror. */
+    private fun PlayerSource.isCandidateHealthy(): Boolean {
+        if (local || isTorrent) return true
+        if (url.isBlank()) return false
+        if (url in triedUrls) return false
+        if (mirrorHostOf(url) in deadHosts) return false
+        if (StreamProbe.knownBad(url)) return false
+        if (ContentRepository.signedExpired(url)) return false
+        return true
+    }
+
+    /** Always pick a fresh healthy server on open (never pin stale saved links
+     *  from previous sessions, which frequently carry expired signed tokens). */
     private suspend fun preferredStartIndex(): Int {
         if (sources.isEmpty()) return 0
-        val last = if (historyKey.isBlank()) null else runCatching {
-            (applicationContext as HikariApp).store.lastSource(historyKey)
-        }.getOrNull()
-        val byUrl = if (last != null && last.url.isNotBlank()) {
-            sources.indexOfFirst { it.url == last.url }
-        } else -1
-        val byName = if (last != null && byUrl < 0 && last.name.isNotBlank()) {
-            sources.indexOfFirst { it.name.equals(last.name, ignoreCase = true) }
-        } else -1
-        // Restore the header variant that actually played last time — but ONLY
-        // on an identical URL. A name-only match is a freshly signed link (or a
-        // different mirror) that may need a completely different header set, so
-        // restoring the remembered variant there could pin the player to the
-        // wrong variant and skip the full → no-Referer → none walk entirely.
-        if (last != null && byUrl >= 0) headerVariant = last.headerVariant.coerceIn(0, 2)
-        return when {
-            byUrl >= 0 -> byUrl
-            byName >= 0 -> byName
-            // Nothing remembered: do not blindly start on row 1. A host that
-            // already answered a terminal failure this session (or a URL a probe
-            // found dead) is skipped, so the tap lands on something that can
-            // actually play instead of burning a full error cycle first.
-            else -> {
-                // Direct play with a real default quality starts on a server
-                // carrying it — chooser mode never reaches here.
-                val wanted = runCatching {
-                    (applicationContext as HikariApp).store.playerDefaultQuality()
-                }.getOrDefault(0)
-                val qi = qualityStartIndex(wanted)
-                if (qi >= 0) qi else healthyStartIndex()
-            }
-        }
+        headerVariant = 0
+        uaVariant = 0
+        val wanted = runCatching {
+            (applicationContext as HikariApp).store.playerDefaultQuality()
+        }.getOrDefault(0)
+        val qi = qualityStartIndex(wanted)
+        return if (qi >= 0) qi else healthyStartIndex()
     }
 
     /** First healthy server carrying the default quality [wanted], or -1.
@@ -3934,8 +3931,7 @@ class PlayerActivity : ComponentActivity() {
         if (wanted <= 0 || sources.isEmpty()) return -1
         val healthyIdx = sources.indices.filter { i ->
             val s = sources[i]
-            !s.isTorrent && s.url.isNotBlank() &&
-                mirrorHostOf(s.url) !in deadHosts && !StreamProbe.knownBad(s.url)
+            !s.isTorrent && s.isCandidateHealthy()
         }
         if (healthyIdx.isEmpty()) return -1
         val known = healthyIdx.mapNotNull { i ->
@@ -3957,25 +3953,15 @@ class PlayerActivity : ComponentActivity() {
             ?: same.first()
     }
 
-    /** First server that is neither on a host that already failed terminally
-     *  this session nor already known-dead from a probe — the best row to start
-     *  playback on. Falls back to row 1 so something always plays. */
+    /** First server that is untried, non-expired, not on a dead host, and not
+     *  known-dead from a probe — preferring probe-verified and highest-ranked
+     *  servers so playback starts cleanly on the first attempt. */
     private fun healthyStartIndex(): Int {
-        val healthy = { s: PlayerSource ->
-            !s.isTorrent && s.url.isNotBlank() &&
-                mirrorHostOf(s.url) !in deadHosts && !StreamProbe.knownBad(s.url)
-        }
-        // A server a probe has already RESOLVED wins: "start playing the instant
-        // one WORKING server is found" is exactly this set — the probe has been to
-        // the host and seen a video (or an HLS/DASH manifest) come back, so this
-        // row is the one that will show a picture, not the one that merely looks
-        // most promising from its name. The searches warm every source as it
-        // arrives (StreamProbe.warmAsync / warm), so by the time playback commits
-        // the fastest host is usually already verified.
         val bestByRank = { list: List<PlayerSource> ->
             list.maxByOrNull { com.hikari.app.data.ServerRanker.score(it.providerId, it.name, it.url) }
         }
-        val verified = sources.filterIndexed { _, s -> healthy(s) && s.probeVerified() }
+        val healthyList = sources.filter { !it.isTorrent && it.isCandidateHealthy() }
+        val verified = healthyList.filter { it.probeVerified() }
         if (verified.isNotEmpty()) {
             val originVerified = bestByRank(verified.filter { it.isFromOrigin() })
             if (originVerified != null) return sources.indexOf(originVerified)
@@ -3984,11 +3970,10 @@ class PlayerActivity : ComponentActivity() {
         }
         // "If I am on MovieBox, play MovieBox's server first": among the servers
         // that can actually play, the highest-ranked one from the origin extension wins.
-        val originList = sources.filter { it.isFromOrigin() && healthy(it) }
+        val originList = healthyList.filter { it.isFromOrigin() }
         if (originList.isNotEmpty()) {
             return sources.indexOf(bestByRank(originList) ?: originList.first())
         }
-        val healthyList = sources.filter { healthy(it) }
         if (healthyList.isNotEmpty()) {
             return sources.indexOf(bestByRank(healthyList) ?: healthyList.first())
         }
@@ -15383,22 +15368,12 @@ class PlayerActivity : ComponentActivity() {
         playDirect(index)
     }
 
-    /** Remembers [src] as the server this video was last played with, so a
-     *  replay continues on the same server (see [preferredStartIndex]). */
+    /** Intentionally does not persist per-URL server links: signed stream
+     *  URLs expire quickly, so replays always fetch fresh links instead of
+     *  re-injecting stale URLs. */
     private fun rememberPlayedSource(index: Int, src: PlayerSource) {
-        if (historyKey.isBlank()) return
-        if (index == lastSavedSourceIndex && headerVariant == lastSavedVariant) return
         lastSavedSourceIndex = index
         lastSavedVariant = headerVariant
-        val key = historyKey
-        val url = src.url
-        val name = src.name
-        val variant = headerVariant
-        // Process-wide scope: this must survive Activity destruction (the
-        // record fired from onStop/onDestroy otherwise dies with lifecycleScope).
-        (applicationContext as HikariApp).appScope.launch {
-            runCatching { (applicationContext as HikariApp).store.setLastSource(key, url, name, variant) }
-        }
     }
 
     /** Warms EVERY torrent row's engine + peer discovery in parallel in the
@@ -15809,13 +15784,26 @@ class PlayerActivity : ComponentActivity() {
      * costs one pause instead of ten. RAM only: TDLib's on-disk store and the
      * video quality are untouched.
      */
-    private fun buildLoadControl(isTd: Boolean = false): DefaultLoadControl =
-        DefaultLoadControl.Builder()
+    private fun buildLoadControl(isTd: Boolean = false): DefaultLoadControl {
+        val slowNet = NetTuning.slowConnection
+        val minBuf = if (isTd) 90_000 else 60_000
+        val maxBuf = if (isTd) 180_000 else 150_000
+        val startBuf = when {
+            isTd -> 1_000
+            slowNet -> 1_800
+            else -> 1_000
+        }
+        val rebuf = when {
+            isTd -> 8_000
+            slowNet -> 4_500
+            else -> 3_000
+        }
+        return DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                if (isTd) 90_000 else 60_000,   // minBufferMs — the steady-state bank to keep topped up
-                if (isTd) 180_000 else 150_000, // maxBufferMs — ceiling when the link can outrun playback
-                if (isTd) 1_000 else 750,       // bufferForPlaybackMs — fast first-frame startup (especially on 480p)
-                if (isTd) 8_000 else 2_000,     // bufferForPlaybackAfterRebufferMs — quick recovery without stutter loops
+                minBuf,   // minBufferMs — steady-state bank to keep topped up
+                maxBuf,   // maxBufferMs — ceiling when the link can outrun playback
+                startBuf, // bufferForPlaybackMs — fast first-frame start without micro-stalls
+                rebuf,    // bufferForPlaybackAfterRebufferMs — cushion that prevents rebuffer stutter loops
             )
             .setBackBuffer(
                 /* backBufferDurationMs = */ 30_000,
@@ -15833,6 +15821,7 @@ class PlayerActivity : ComponentActivity() {
                     .toInt()
             )
             .build()
+    }
 
     /** Safe entry point: any unexpected exception during player setup (a bad
      *  source URL, a plugin-supplied header, an ExoPlayer hiccup) must surface
@@ -20062,6 +20051,16 @@ class PlayerActivity : ComponentActivity() {
             // a fresh link before walking the list — exactly like a stale
             // 403 — instead of grinding sibling rows of the same dead file.
             val staleGoneRefresh = httpStatus == 404 || httpStatus == 410
+            // Purge proved-dead URLs from the global cache immediately so they
+            // never resurface on failover or on a subsequent tap.
+            if (httpStatus == 403 || httpStatus == 404 || httpStatus == 410) {
+                sources.getOrNull(currentIndex)?.url
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { deadUrl ->
+                        triedUrls.add(deadUrl)
+                        com.hikari.app.data.StreamCache.removeUrl(deadUrl)
+                    }
+            }
             if ((httpStatus == 403 || httpStatus == 428 || loopback400Refresh || stale5xxRefresh || staleGoneRefresh) &&
                 liveSessionId != null &&
                 signedLinkRefreshes < 2 &&
@@ -20070,7 +20069,10 @@ class PlayerActivity : ComponentActivity() {
                 signedLinkRefreshes++
                 sources.getOrNull(currentIndex)?.url
                     ?.takeIf { it.isNotBlank() }
-                    ?.let { triedUrls.add(it) }
+                    ?.let { deadUrl ->
+                        triedUrls.add(deadUrl)
+                        com.hikari.app.data.StreamCache.removeUrl(deadUrl)
+                    }
                 noSubsRetry = false
                 resetHeaderWalk()
                 if (refreshSources(currentIndex, details)) return
@@ -20164,7 +20166,10 @@ class PlayerActivity : ComponentActivity() {
         val untried = { i: Int ->
             i != currentIndex && run {
                 val s = sources[i]
-                (s.isTorrent || s.url.isNotBlank()) && !(s.url.isNotEmpty() && s.url in triedUrls)
+                (s.isTorrent || (s.url.isNotBlank() &&
+                    !ContentRepository.signedExpired(s.url) &&
+                    !StreamProbe.knownBad(s.url))) &&
+                    !(s.url.isNotEmpty() && s.url in triedUrls)
             }
         }
         // PASS 1: a server the probe has already RESOLVED. That is a link the
@@ -21072,7 +21077,10 @@ class PlayerActivity : ComponentActivity() {
         var fallback = -1
         for (i in sources.indices) {
             val s = sources[i]
-            if (!s.isTorrent && s.url.isBlank()) continue
+            if (!s.isTorrent) {
+                if (s.url.isBlank()) continue
+                if (ContentRepository.signedExpired(s.url) || StreamProbe.knownBad(s.url)) continue
+            }
             if (s.url.isNotEmpty() && s.url in triedUrls) continue
             if (preferredName.isNotBlank() && s.name.equals(preferredName, ignoreCase = true)) return i
             if (fallback < 0) fallback = i
