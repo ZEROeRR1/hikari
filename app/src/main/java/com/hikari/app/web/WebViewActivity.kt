@@ -67,12 +67,76 @@ class WebViewActivity : ComponentActivity() {
     private var cursorView: View? = null
     private var cursorX = 0f
     private var cursorY = 0f
-    private val detectedVideos = LinkedHashSet<String>()
-    private val detectedHeaders = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
-    private val detectedIsM3u8 = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
-    private val detectedIsMpd = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private data class CapturedStream(
+        val url: String,
+        val headers: Map<String, String>,
+        val isM3u8: Boolean,
+        val isMpd: Boolean,
+        val isMaster: Boolean,
+        val isDrmHint: Boolean,
+        val isSuspectedJunk: Boolean,
+        val qualityLabel: String,
+        val sizeBytes: Long,
+        val capturedAtMs: Long,
+        val groupKey: String,
+    )
+
+    private data class CapturedSubtitle(
+        val url: String,
+        val lang: String,
+        val capturedAtMs: Long,
+        val groupKey: String,
+    )
+
+    private data class PlaybackSnapshot(
+        val src: String,
+        val durationSec: Double,
+        val width: Int,
+        val height: Int,
+        val muted: Boolean,
+        val loop: Boolean,
+        val autoplay: Boolean,
+        val playing: Boolean,
+        val atMs: Long,
+    ) {
+        fun isLikelyPreview(): Boolean =
+            (muted && loop) ||
+                (durationSec > 0.0 && durationSec < 120.0 && (muted || autoplay)) ||
+                (width in 1..260 && height in 1..180)
+    }
+
+    private data class ProbeResult(
+        val isM3u8: Boolean,
+        val isMpd: Boolean,
+        val isMaster: Boolean,
+        val isDrmHint: Boolean,
+        val sizeBytes: Long,
+        val qualityLabel: String,
+    )
+
+    private data class VideoGroup(
+        val groupKey: String,
+        val streams: List<CapturedStream>,
+        val subtitles: List<CapturedSubtitle>,
+        val score: Int,
+        val isJunkGroup: Boolean,
+    )
+
+    private val captureLock = Any()
+    private val capturedStreams = LinkedHashMap<String, CapturedStream>()
+    private val capturedSubtitles = LinkedHashMap<String, CapturedSubtitle>()
     private val probedUrls = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-    private val detectedSubtitles = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val probeExecutor: java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newFixedThreadPool(3) { r ->
+            Thread(r, "hikari-web-probe").apply { isDaemon = true }
+        }
+    @Volatile private var activePlayback: PlaybackSnapshot? = null
+    @Volatile private var lastMainPlayAtMs: Long = 0L
+    @Volatile private var captureArmed: Boolean = false
+    @Volatile private var captureArmedAtMs: Long = 0L
+    @Volatile private var armedGroupKey: String? = null
+    @Volatile private var armedLockUntilMs: Long = 0L
+    private var armedDisarmRunnable: Runnable? = null
     @Volatile private var detectedSeason: Int = 0
     @Volatile private var detectedEpisode: Int = 0
     private var pageUrl: String? = null
@@ -532,15 +596,30 @@ class WebViewActivity : ComponentActivity() {
         }
 
         videoChip = TextView(this).apply {
-            text = I18n.t("\u25B6 Play video")
-            visibility = View.GONE
-            setBackgroundColor(0xFF3D5AFE.toInt())
+            text = I18n.t("\uD83C\uDFAF Grab")
+            visibility = if (autoCloseWhenCloudflarePassed) View.GONE else View.VISIBLE
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            textSize = 14f
-            setPadding(dp(18), dp(10), dp(18), dp(10))
+            textSize = 13f
+            minHeight = dp(40)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xD91E2433.toInt())
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), 0x55FFFFFF)
+            }
+            setPadding(dp(16), dp(9), dp(16), dp(9))
+            elevation = dp(5).toFloat()
             isClickable = true
+            isLongClickable = true
             setOnClickListener { playVideo() }
+            setOnLongClickListener {
+                if (captureArmed) {
+                    disarmManualCapture(showToast = true)
+                } else {
+                    armManualCapture()
+                }
+                true
+            }
         }
 
         webView = try {
@@ -602,8 +681,11 @@ class WebViewActivity : ComponentActivity() {
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                ).apply { bottomMargin = dp(28) }
+                    Gravity.BOTTOM or Gravity.END
+                ).apply {
+                    bottomMargin = dp(24)
+                    rightMargin = dp(12)
+                }
             )
         }
 
@@ -677,6 +759,71 @@ class WebViewActivity : ComponentActivity() {
                         v.performClick()
                         false
                     }
+                }
+                else -> false
+            }
+        }
+
+        val chipLp = videoChip.layoutParams as FrameLayout.LayoutParams
+        var chipDownX = 0f
+        var chipDownY = 0f
+        var chipStartRight = 0
+        var chipStartBottom = 0
+        var chipDragging = false
+        var chipLongPressed = false
+        val chipLongPressRunnable = Runnable {
+            if (!chipDragging) {
+                chipLongPressed = true
+                videoChip.performLongClick()
+            }
+        }
+        videoChip.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    chipDownX = e.rawX
+                    chipDownY = e.rawY
+                    chipStartRight = chipLp.rightMargin
+                    chipStartBottom = chipLp.bottomMargin
+                    chipDragging = false
+                    chipLongPressed = false
+                    verifyHandler.postDelayed(
+                        chipLongPressRunnable,
+                        android.view.ViewConfiguration.getLongPressTimeout().toLong(),
+                    )
+                    true
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - chipDownX
+                    val dy = e.rawY - chipDownY
+                    if (!chipDragging &&
+                        (kotlin.math.abs(dx) > pillTouchSlop || kotlin.math.abs(dy) > pillTouchSlop)
+                    ) {
+                        chipDragging = true
+                        verifyHandler.removeCallbacks(chipLongPressRunnable)
+                    }
+                    if (chipDragging) {
+                        val maxRight = (content.width - v.width).coerceAtLeast(0)
+                        val maxBottom = (content.height - v.height).coerceAtLeast(0)
+                        chipLp.rightMargin = (chipStartRight - dx.toInt()).coerceIn(0, maxRight)
+                        chipLp.bottomMargin = (chipStartBottom - dy.toInt()).coerceIn(0, maxBottom)
+                        v.layoutParams = chipLp
+                    }
+                    true
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    verifyHandler.removeCallbacks(chipLongPressRunnable)
+                    if (chipDragging) {
+                        chipDragging = false
+                    } else if (!chipLongPressed) {
+                        v.performClick()
+                    }
+                    true
+                }
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    verifyHandler.removeCallbacks(chipLongPressRunnable)
+                    chipDragging = false
+                    chipLongPressed = false
+                    true
                 }
                 else -> false
             }
@@ -876,8 +1023,14 @@ class WebViewActivity : ComponentActivity() {
                         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                     }
                 }
-                if (VIDEO_URL_RE.containsMatchIn(u) || looksLikeCandidateStream(request, u)) {
-                    maybeAddVideo(u, request.requestHeaders)
+                if (!autoCloseWhenCloudflarePassed && !request.isForMainFrame) {
+                    if (looksLikeSubtitleUrl(u, request.requestHeaders)) {
+                        addCapturedSubtitle(u, guessSubtitleLang(u))
+                    } else if (!isAdOrBlockedMediaUrl(u) &&
+                        (VIDEO_URL_RE.containsMatchIn(u) || looksLikeCandidateStream(request, u))
+                    ) {
+                        maybeAddVideo(u, request.requestHeaders)
+                    }
                 }
                 if (!verifyAllowRedirects) {
                     // Cloudflare-verification mode: never let a redirect land on a
@@ -955,12 +1108,7 @@ class WebViewActivity : ComponentActivity() {
                     webView.settings.loadWithOverviewMode = true
                     applyDesktopScale()
                 }
-                detectedVideos.clear()
-                detectedHeaders.clear()
-                detectedIsM3u8.clear()
-                detectedIsMpd.clear()
-                detectedSubtitles.clear()
-                probedUrls.clear()
+                clearCapturedMedia(keepArmed = false)
                 detectedSeason = 0
                 detectedEpisode = 0
                 updateEpisodeFromUrl(url)
@@ -970,6 +1118,7 @@ class WebViewActivity : ComponentActivity() {
                 }
                 if (!autoCloseWhenCloudflarePassed) {
                     runCatching { view?.evaluateJavascript(STREAM_HOOK_JS, null) }
+                    runCatching { view?.evaluateJavascript(PLAY_TRACKER_JS, null) }
                 }
                 scanHandler.removeCallbacksAndMessages(null)
                 progressBar.visibility = View.VISIBLE
@@ -1012,8 +1161,10 @@ class WebViewActivity : ComponentActivity() {
                     return
                 }
                 view?.evaluateJavascript(STREAM_HOOK_JS, null)
+                view?.evaluateJavascript(PLAY_TRACKER_JS, null)
                 view?.evaluateJavascript(VIDEO_POLYFILL_JS, null)
                 view?.evaluateJavascript(STUCK_MONITOR_JS, null)
+                updateVideoChipUi()
                 if (translateEnabled) view?.evaluateJavascript(TRANSLATE_JS, null)
                 injectElementBlocker(view)
                 scanRunnable?.let { scanHandler.removeCallbacks(it) }
@@ -1022,14 +1173,17 @@ class WebViewActivity : ComponentActivity() {
                         val v = webView
                         if (v == null) return
                         v.evaluateJavascript(STUCK_MONITOR_JS, null)
+                        v.evaluateJavascript(PLAY_TRACKER_JS, null)
                         updateEpisodeFromUrl(pageUrl ?: v.url)
                         v.evaluateJavascript(SUBTITLE_SCAN_JS) { subRes ->
                             extractSubtitlePairs(subRes).forEach { (sUrl, sLang) ->
-                                detectedSubtitles.putIfAbsent(sUrl, sLang)
+                                addCapturedSubtitle(sUrl, sLang)
                             }
                         }
-                        v.evaluateJavascript(VIDEO_SCAN_JS) { res ->
-                            for (u in extractUrls(res)) maybeAddVideo(u)
+                        if (!captureArmed) {
+                            v.evaluateJavascript(VIDEO_SCAN_JS) { res ->
+                                for (u in extractUrls(res)) maybeAddVideo(u)
+                            }
                         }
                         v.evaluateJavascript(VIDEO_PLAYING_JS) { res ->
                             videoPlaying = res?.trim()?.trim('"') == "true"
@@ -1211,6 +1365,7 @@ class WebViewActivity : ComponentActivity() {
                         ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                     )
                 }
+                videoChip.visibility = View.GONE
                 hideSystemBars()
                 androidx.core.view.ViewCompat.requestApplyInsets(rootView)
             }
@@ -1252,6 +1407,7 @@ class WebViewActivity : ComponentActivity() {
         customViewCallback?.let { runCatching { it.onCustomViewHidden() } }
         customViewCallback = null
         showSystemBars()
+        updateVideoChipUi()
         androidx.core.view.ViewCompat.requestApplyInsets(rootView)
     }
 
@@ -1263,7 +1419,11 @@ class WebViewActivity : ComponentActivity() {
         menu.menu.add(0, 2, 0, "\u2192 Forward")
         menu.menu.add(0, 3, 0, "\u21BB Reload")
         menu.menu.add(0, 4, 0, "\u2302 Go to app home")
-        menu.menu.add(0, 5, 0, "\u25B6 Open in player")
+        menu.menu.add(0, 5, 0, "\u25B6 Video grabber / Open in player")
+        menu.menu.add(
+            0, 16, 1,
+            if (captureArmed) "\u2716 Cancel next-Play grab" else "\uD83C\uDFAF Arm grabber (next Play)",
+        )
         menu.menu.add(0, 6, 0, "Open in browser")
         val blockedHost = lastBlockedRedirectHost
         if (blockedHost != null && blockedHost.isNotBlank()) {
@@ -1326,6 +1486,7 @@ class WebViewActivity : ComponentActivity() {
                 13 -> toggleSiteAdblock()
                 14 -> blockAdSite()
                 15 -> toggleDesktopSite()
+                16 -> if (captureArmed) disarmManualCapture(showToast = true) else armManualCapture()
             }
             true
         }
@@ -1785,28 +1946,232 @@ class WebViewActivity : ComponentActivity() {
         applyDesktopScale()
     }
 
+    private fun clearCapturedMedia(keepArmed: Boolean) {
+        synchronized(captureLock) {
+            capturedStreams.clear()
+            capturedSubtitles.clear()
+        }
+        probedUrls.clear()
+        activePlayback = null
+        lastMainPlayAtMs = 0L
+        if (!keepArmed) {
+            armedDisarmRunnable?.let { verifyHandler.removeCallbacks(it) }
+            armedDisarmRunnable = null
+            captureArmed = false
+            captureArmedAtMs = 0L
+            armedGroupKey = null
+            armedLockUntilMs = 0L
+        }
+        updateVideoChipUi()
+    }
+
+    private fun armManualCapture() {
+        if (autoCloseWhenCloudflarePassed) return
+        clearCapturedMedia(keepArmed = false)
+        captureArmed = true
+        captureArmedAtMs = System.currentTimeMillis()
+        armedGroupKey = null
+        armedLockUntilMs = 0L
+        updateVideoChipUi()
+        Toast.makeText(
+            this,
+            I18n.t("Grabber armed — tap Play on the video you want"),
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    private fun disarmManualCapture(showToast: Boolean) {
+        armedDisarmRunnable?.let { verifyHandler.removeCallbacks(it) }
+        armedDisarmRunnable = null
+        captureArmed = false
+        armedGroupKey = null
+        armedLockUntilMs = 0L
+        updateVideoChipUi()
+        if (showToast) {
+            Toast.makeText(this, I18n.t("Manual grabber cancelled"), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun scheduleArmedAutoDisarm() {
+        armedDisarmRunnable?.let { verifyHandler.removeCallbacks(it) }
+        val task = Runnable {
+            armedDisarmRunnable = null
+            if (!captureArmed) return@Runnable
+            captureArmed = false
+            armedLockUntilMs = 0L
+            updateVideoChipUi()
+        }
+        armedDisarmRunnable = task
+        verifyHandler.postDelayed(task, ARMED_GRACE_WINDOW_MS)
+    }
+
+    private fun updateVideoChipUi() {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (autoCloseWhenCloudflarePassed || customView != null) {
+                videoChip.visibility = View.GONE
+                return@runOnUiThread
+            }
+            val groups = buildRankedGroups()
+            val primaryGroup = groups.firstOrNull { !it.isJunkGroup }
+            val primaryCount = primaryGroup?.streams?.size ?: 0
+            val totalClean = groups.filterNot { it.isJunkGroup }.sumOf { it.streams.size }
+            val totalAll = groups.sumOf { it.streams.size }
+            val bgColor: Int
+            val label: String
+            when {
+                captureArmed && primaryCount > 0 -> {
+                    bgColor = 0xE62E7D32.toInt()
+                    label = "\u25B6 Grab ($primaryCount) \u2713"
+                }
+                captureArmed -> {
+                    bgColor = 0xE6EF6C00.toInt()
+                    label = "\uD83C\uDFAF Tap Play on video\u2026"
+                }
+                primaryCount > 0 -> {
+                    bgColor = 0xE63D5AFE.toInt()
+                    val subCnt = primaryGroup?.subtitles?.size ?: 0
+                    label = if (subCnt > 0) "\u25B6 Grab ($primaryCount \u00B7 ${subCnt} sub)"
+                    else "\u25B6 Grab ($primaryCount)"
+                }
+                totalClean > 0 -> {
+                    bgColor = 0xE63D5AFE.toInt()
+                    label = "\u25B6 Grab ($totalClean)"
+                }
+                totalAll > 0 -> {
+                    bgColor = 0xD937474F.toInt()
+                    label = "\uD83C\uDFAF Grab ($totalAll)"
+                }
+                else -> {
+                    bgColor = 0xCC1E2433.toInt()
+                    label = "\uD83C\uDFAF Grab"
+                }
+            }
+            videoChip.text = label
+            videoChip.background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(bgColor)
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), 0x55FFFFFF)
+            }
+            videoChip.visibility = View.VISIBLE
+        }
+    }
+
+    private fun isAdOrBlockedMediaUrl(u: String): Boolean {
+        val low = u.lowercase()
+        val host = runCatching { java.net.URI(u).host?.lowercase().orEmpty() }.getOrDefault("")
+        if (host.isNotBlank() && !AdBlocker.matches(host, whitelistDomains)) {
+            if (AD_HOST_RE.containsMatchIn(host)) return true
+        }
+        return AD_MEDIA_URL_RE.containsMatchIn(low)
+    }
+
+    private fun isSuspectedTrailerOrPreview(u: String): Boolean {
+        val low = u.lowercase()
+        val activeSrc = activePlayback?.takeIf { !it.isLikelyPreview() }?.src
+        if (!activeSrc.isNullOrBlank() && activeSrc == u) return false
+        return TRAILER_PREVIEW_RE.containsMatchIn(low)
+    }
+
+    private fun looksLikeSubtitleUrl(u: String, reqHeaders: Map<String, String>? = null): Boolean {
+        if (!u.startsWith("http", ignoreCase = true)) return false
+        if (isAdOrBlockedMediaUrl(u)) return false
+        val path = u.substringBefore('?').substringBefore('#').lowercase()
+        if (SUBTITLE_EXT_RE.containsMatchIn(path)) return true
+        val accept = reqHeaders?.entries?.firstOrNull { it.key.equals("Accept", true) }?.value
+            ?.lowercase().orEmpty()
+        return accept.contains("text/vtt") || accept.contains("application/ttml+xml")
+    }
+
+    private fun guessSubtitleLang(u: String, hint: String = ""): String {
+        val h = hint.trim()
+        if (h.isNotBlank() && !h.equals("sub", ignoreCase = true)) return h
+        val seg = u.substringBefore('?').substringAfterLast('/').lowercase()
+        val m = SUB_LANG_RE.find(seg)
+        return m?.groupValues?.getOrNull(1)?.replaceFirstChar { it.uppercase() } ?: "Sub"
+    }
+
+    private fun streamGroupKey(url: String): String = runCatching {
+        val uri = java.net.URI(url)
+        val scheme = (uri.scheme ?: "https").lowercase()
+        val host = (uri.host ?: "").lowercase()
+        val rawPath = uri.path.orEmpty()
+        val dir = rawPath.substringBeforeLast('/', "")
+            .replace(GROUP_TAIL_RE, "")
+        "$scheme://$host$dir"
+    }.getOrElse { url.substringBefore('?').substringBeforeLast('/') }
+
+    private fun inferQualityLabel(url: String, isMaster: Boolean, isM3u8: Boolean, isMpd: Boolean): String {
+        val low = url.lowercase()
+        if (isMaster) return if (isMpd) "Master \u00B7 DASH" else "Master \u00B7 HLS"
+        val res = when {
+            Q_4K_RE.containsMatchIn(low) -> "4K"
+            Q_1440_RE.containsMatchIn(low) -> "1440p"
+            Q_1080_RE.containsMatchIn(low) -> "1080p"
+            Q_720_RE.containsMatchIn(low) -> "720p"
+            Q_480_RE.containsMatchIn(low) -> "480p"
+            Q_360_RE.containsMatchIn(low) -> "360p"
+            Q_240_RE.containsMatchIn(low) -> "240p"
+            else -> ""
+        }
+        val kind = when {
+            isM3u8 -> "HLS"
+            isMpd -> "DASH"
+            low.substringBefore('?').endsWith(".mkv") -> "MKV"
+            low.substringBefore('?').endsWith(".webm") -> "WebM"
+            else -> "MP4"
+        }
+        return if (res.isNotBlank()) "$res \u00B7 $kind" else kind
+    }
+
     private fun looksLikeCandidateStream(request: WebResourceRequest, u: String): Boolean {
         if (request.isForMainFrame) return false
+        if (isAdOrBlockedMediaUrl(u)) return false
         val low = u.lowercase()
-        if (low.endsWith(".js") || low.endsWith(".css") || low.endsWith(".png") ||
-            low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".webp") ||
-            low.endsWith(".gif") || low.endsWith(".svg") || low.endsWith(".woff") ||
-            low.endsWith(".woff2") || low.endsWith(".ico") || low.endsWith(".vtt") ||
-            low.endsWith(".srt")
-        ) return false
-        // Skip individual HLS .ts/.m4s segments so we surface the master/variant playlist instead
-        if (low.substringBefore('?').endsWith(".ts") || low.substringBefore('?').endsWith(".m4s")) return false
+        val path = low.substringBefore('?').substringBefore('#')
+        if (IGNORED_ASSET_EXT_RE.containsMatchIn(path)) return false
+        // Skip raw HLS/DASH media chunks & encryption keys so only playable playlists/files enter the buffer.
+        if (SEGMENT_EXT_RE.containsMatchIn(path)) return false
         val h = request.requestHeaders
-        if (h?.containsKey("Range") == true) return true
-        val accept = h?.get("Accept")?.lowercase().orEmpty()
-        if (accept.contains("video/") || accept.contains("mpegurl") || accept.contains("dash+xml") ||
-            accept.contains("application/octet-stream")
-        ) return true
-        return low.contains("m3u8") || low.contains(".mpd") || low.contains(".mp4") ||
+        val accept = h?.entries?.firstOrNull { it.key.equals("Accept", true) }?.value
+            ?.lowercase().orEmpty()
+        if (accept.contains("video/") || accept.contains("mpegurl") || accept.contains("dash+xml")) {
+            return true
+        }
+        val hasMediaHint = low.contains("m3u8") || low.contains(".mpd") || low.contains(".mp4") ||
             low.contains(".mkv") || low.contains(".webm") || low.contains("master.txt") ||
-            low.contains("playlist") || low.contains("manifest") || low.contains("m3u8-proxy") ||
-            low.contains("videoplayback") || low.contains("/stream") || low.contains("/hls/") ||
-            low.contains("/dash/") || low.contains("index.m3u8") || low.contains("chunklist")
+            low.contains("m3u8-proxy") || low.contains("videoplayback") ||
+            low.contains("/hls/") || low.contains("/dash/") || low.contains("index.m3u8") ||
+            low.contains("chunklist") || low.contains("playlist.m3u8") || low.contains("manifest.mpd")
+        if (hasMediaHint) return true
+        if (h?.keys?.any { it.equals("Range", true) } == true &&
+            (accept.contains("application/octet-stream") || low.contains("/video") || low.contains("/stream") || low.contains("/media/"))
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun addCapturedSubtitle(url: String, lang: String) {
+        if (autoCloseWhenCloudflarePassed) return
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("http", ignoreCase = true)) return
+        if (isAdOrBlockedMediaUrl(cleanUrl)) return
+        val now = System.currentTimeMillis()
+        val sub = CapturedSubtitle(
+            url = cleanUrl,
+            lang = guessSubtitleLang(cleanUrl, lang),
+            capturedAtMs = now,
+            groupKey = streamGroupKey(cleanUrl),
+        )
+        synchronized(captureLock) {
+            capturedSubtitles[cleanUrl] = sub
+            while (capturedSubtitles.size > MAX_CAPTURED_SUBS) {
+                val first = capturedSubtitles.keys.firstOrNull() ?: break
+                capturedSubtitles.remove(first)
+            }
+        }
+        updateVideoChipUi()
     }
 
     private fun addConfirmedVideo(
@@ -1814,50 +2179,129 @@ class WebViewActivity : ComponentActivity() {
         headers: Map<String, String>? = null,
         isM3u8: Boolean = false,
         isMpd: Boolean = false,
+        isMaster: Boolean = false,
+        isDrmHint: Boolean = false,
+        sizeBytes: Long = -1L,
+        qualityLabel: String = "",
     ) {
         if (autoCloseWhenCloudflarePassed) return
         if (!url.startsWith("http", ignoreCase = true)) return
-        if (isM3u8) detectedIsM3u8[url] = true
-        if (isMpd) detectedIsMpd[url] = true
-        if (!headers.isNullOrEmpty()) detectedHeaders[url] = headers
-        runOnUiThread {
-            if (detectedVideos.add(url)) {
-                videoChip.text = "\u25B6 ${detectedVideos.size} video" +
-                    if (detectedVideos.size > 1) "s" else ""
-                videoChip.visibility = View.VISIBLE
+        if (isAdOrBlockedMediaUrl(url)) return
+        val now = System.currentTimeMillis()
+        val grpKey = streamGroupKey(url)
+        val tinyDirect = !isM3u8 && !isMpd && sizeBytes in 1L until MIN_DIRECT_VIDEO_BYTES
+        val junk = tinyDirect || isSuspectedTrailerOrPreview(url)
+
+        // In manual Armed mode, ignore junk and lock onto the first real stream group
+        // triggered after arming, allowing a short grace window for its qualities + subs.
+        if (captureArmed) {
+            if (junk) return
+            val locked = armedGroupKey
+            if (locked == null) {
+                armedGroupKey = grpKey
+                armedLockUntilMs = now + ARMED_GRACE_WINDOW_MS
+                scheduleArmedAutoDisarm()
+            } else if (grpKey != locked && now > armedLockUntilMs) {
+                return
+            }
+        }
+
+        val label = qualityLabel.ifBlank { inferQualityLabel(url, isMaster, isM3u8, isMpd) }
+        val entry = CapturedStream(
+            url = url,
+            headers = headers?.let { HashMap(it) } ?: emptyMap(),
+            isM3u8 = isM3u8,
+            isMpd = isMpd,
+            isMaster = isMaster,
+            isDrmHint = isDrmHint,
+            isSuspectedJunk = junk,
+            qualityLabel = label,
+            sizeBytes = sizeBytes,
+            capturedAtMs = now,
+            groupKey = grpKey,
+        )
+        var changed = false
+        synchronized(captureLock) {
+            val prev = capturedStreams[url]
+            if (prev == null) {
+                capturedStreams[url] = entry
+                changed = true
+                while (capturedStreams.size > MAX_CAPTURED_STREAMS) {
+                    val oldest = capturedStreams.entries
+                        .sortedBy { if (it.value.isSuspectedJunk) 0L else it.value.capturedAtMs }
+                        .firstOrNull()?.key ?: break
+                    capturedStreams.remove(oldest)
+                }
+            } else {
+                val merged = prev.copy(
+                    headers = if (entry.headers.isNotEmpty()) entry.headers else prev.headers,
+                    isM3u8 = prev.isM3u8 || entry.isM3u8,
+                    isMpd = prev.isMpd || entry.isMpd,
+                    isMaster = prev.isMaster || entry.isMaster,
+                    isDrmHint = prev.isDrmHint || entry.isDrmHint,
+                    isSuspectedJunk = prev.isSuspectedJunk && entry.isSuspectedJunk,
+                    qualityLabel = if (entry.isMaster || prev.qualityLabel.isBlank()) entry.qualityLabel else prev.qualityLabel,
+                    sizeBytes = maxOf(prev.sizeBytes, entry.sizeBytes),
+                    capturedAtMs = now,
+                )
+                capturedStreams[url] = merged
+                if (merged != prev) changed = true
+            }
+        }
+        if (changed) updateVideoChipUi()
+    }
+
+    /** Adds [url] to the captured buffer ONLY after confirming it serves real video. */
+    private fun maybeAddVideo(url: String, reqHeaders: Map<String, String>? = null) {
+        if (autoCloseWhenCloudflarePassed) return
+        if (!url.startsWith("http", ignoreCase = true)) return
+        if (isAdOrBlockedMediaUrl(url)) return
+        val path = url.substringBefore('?').substringBefore('#').lowercase()
+        if (SEGMENT_EXT_RE.containsMatchIn(path) || IGNORED_ASSET_EXT_RE.containsMatchIn(path)) return
+        synchronized(captureLock) {
+            if (capturedStreams.containsKey(url)) return
+        }
+        if (probedUrls.size > MAX_PROBED_URLS) probedUrls.clear()
+        if (!probedUrls.add(url)) return
+        val capturedHeaders = reqHeaders?.let { HashMap(it) }
+        runCatching {
+            probeExecutor.execute {
+                val probe = probeRealVideo(url, capturedHeaders)
+                if (probe != null) {
+                    addConfirmedVideo(
+                        url = url,
+                        headers = capturedHeaders,
+                        isM3u8 = probe.isM3u8,
+                        isMpd = probe.isMpd,
+                        isMaster = probe.isMaster,
+                        isDrmHint = probe.isDrmHint,
+                        sizeBytes = probe.sizeBytes,
+                        qualityLabel = probe.qualityLabel,
+                    )
+                }
             }
         }
     }
 
-    /** Adds [url] to the detected set ONLY after confirming it serves real video. */
-    private fun maybeAddVideo(url: String, reqHeaders: Map<String, String>? = null) {
-        // Verification view never offers video.
-        if (autoCloseWhenCloudflarePassed) return
-        if (!url.startsWith("http", ignoreCase = true)) return
-        if (detectedVideos.contains(url)) return
-        if (!probedUrls.add(url)) return
-        val capturedHeaders = reqHeaders?.let { HashMap(it) }
-        Thread {
-            val probe = probeRealVideo(url, capturedHeaders)
-            if (probe != null) {
-                addConfirmedVideo(url, capturedHeaders, isM3u8 = probe.first, isMpd = probe.second)
-            }
-        }.start()
-    }
-
     private fun isMediaRequest(request: WebResourceRequest): Boolean {
+        val u = request.url.toString()
+        if (isAdOrBlockedMediaUrl(u)) return false
         val h = request.requestHeaders
-        if (h?.containsKey("Range") == true) return true
-        val accept = h?.get("Accept")?.lowercase().orEmpty()
-        if (accept.contains("video/") || accept.contains("application/octet-stream")) return true
-        val u = request.url.toString().lowercase()
-        return u.contains(".mp4") || u.contains(".m3u8") || u.contains(".mpd") ||
-            u.contains(".ts?") || u.contains("videoplayback") || u.contains("/videos/") ||
-            u.contains("/media/") || u.contains("phncdn") || u.contains("streamable")
+        if (h?.keys?.any { it.equals("Range", true) } == true) return true
+        val accept = h?.entries?.firstOrNull { it.key.equals("Accept", true) }?.value
+            ?.lowercase().orEmpty()
+        if (accept.contains("video/") || accept.contains("application/octet-stream") ||
+            accept.contains("mpegurl") || accept.contains("dash+xml")
+        ) return true
+        val low = u.lowercase()
+        return low.contains(".mp4") || low.contains(".m3u8") || low.contains(".mpd") ||
+            low.contains(".ts?") || low.contains("videoplayback") || low.contains("/videos/") ||
+            low.contains("/media/") || low.contains("phncdn") || low.contains("streamable")
     }
 
-    /** Fetches a few bytes and returns (isM3u8, isMpd) if [url] is actual video content, else null. */
-    private fun probeRealVideo(url: String, reqHeaders: Map<String, String>? = null): Pair<Boolean, Boolean>? {
+    /** Fetches the first 2 KiB and inspects headers/bytes to confirm real video,
+     *  detect master vs variant playlists, total file size, and DRM markers. */
+    private fun probeRealVideo(url: String, reqHeaders: Map<String, String>? = null): ProbeResult? {
         val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
         val ref = reqHeaders?.entries?.firstOrNull { it.key.equals("Referer", true) }?.value
             ?.takeIf { it.isNotBlank() } ?: pageUrl ?: url
@@ -1876,17 +2320,46 @@ class WebViewActivity : ComponentActivity() {
         r.use { resp ->
             if (!resp.isSuccessful) return null
             val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+            val contentRange = resp.header("Content-Range").orEmpty()
+            val totalSize = contentRange.substringAfter('/', "").trim().toLongOrNull()
+                ?: resp.header("Content-Length")?.trim()?.toLongOrNull()
+                ?: -1L
             val body = resp.body?.bytes() ?: return null
             val head = String(body, 0, minOf(body.size, 2048), Charsets.ISO_8859_1).trimStart()
+            val headLow = head.lowercase()
             val lowUrl = url.lowercase()
-            return when {
-                head.startsWith("#EXTM3U") || ct.contains("mpegurl") || lowUrl.contains("m3u8") -> true to false
-                ct.contains("application/dash+xml") || head.contains("<mpd", ignoreCase = true) || lowUrl.contains(".mpd") -> false to true
-                ct.contains("video/") -> false to false
-                ct.contains("application/octet-stream") && (looksLikeMp4(body) || looksLikeMkvOrWebm(body) || body.size >= 512) -> false to false
-                head.contains("#EXT-X-STREAM-INF") || head.contains("#EXT-X-TARGETDURATION") -> true to false
-                else -> null
+
+            // Sidecar subtitle disguised under a generic endpoint
+            if (head.startsWith("WEBVTT") || ct.contains("text/vtt") || ct.contains("application/ttml+xml")) {
+                addCapturedSubtitle(url, guessSubtitleLang(url))
+                return null
             }
+
+            val isHls = head.startsWith("#EXTM3U") || ct.contains("mpegurl") ||
+                head.contains("#EXT-X-STREAM-INF") || head.contains("#EXT-X-TARGETDURATION") ||
+                lowUrl.substringBefore('?').endsWith(".m3u8")
+            val isDash = !isHls && (ct.contains("application/dash+xml") ||
+                headLow.contains("<mpd") || lowUrl.substringBefore('?').endsWith(".mpd"))
+            val isDirect = !isHls && !isDash && (ct.contains("video/") ||
+                (ct.contains("application/octet-stream") && (looksLikeMp4(body) || looksLikeMkvOrWebm(body))))
+            if (!isHls && !isDash && !isDirect) return null
+
+            val isMaster = when {
+                isHls -> head.contains("#EXT-X-STREAM-INF", ignoreCase = true) ||
+                    lowUrl.contains("master.m3u8") || lowUrl.contains("playlist.m3u8")
+                isDash -> true
+                else -> false
+            }
+            val isDrm = DRM_HINT_RE.containsMatchIn(headLow) || DRM_URL_HINT_RE.containsMatchIn(lowUrl)
+            val qLabel = inferQualityLabel(url, isMaster, isHls, isDash)
+            return ProbeResult(
+                isM3u8 = isHls,
+                isMpd = isDash,
+                isMaster = isMaster,
+                isDrmHint = isDrm,
+                sizeBytes = totalSize,
+                qualityLabel = qLabel,
+            )
         }
     }
 
@@ -1905,20 +2378,242 @@ class WebViewActivity : ComponentActivity() {
                 (b[4] == 'm'.code.toByte() && b[5] == 'd'.code.toByte() && b[6] == 'a'.code.toByte() && b[7] == 't'.code.toByte()))
     }
 
+    private fun buildRankedGroups(): List<VideoGroup> {
+        val streamsCopy: List<CapturedStream>
+        val subsCopy: List<CapturedSubtitle>
+        synchronized(captureLock) {
+            streamsCopy = capturedStreams.values.toList()
+            subsCopy = capturedSubtitles.values.toList()
+        }
+        if (streamsCopy.isEmpty()) return emptyList()
+
+        val pb = activePlayback
+        val playTs = lastMainPlayAtMs
+        val activeSrc = pb?.src.orEmpty()
+        val activeGroup = if (activeSrc.startsWith("http", true)) streamGroupKey(activeSrc) else ""
+        val lockedKey = armedGroupKey
+
+        val byGroup = streamsCopy.groupBy { it.groupKey }
+        val out = ArrayList<VideoGroup>(byGroup.size)
+        for ((gKey, members) in byGroup) {
+            val sortedMembers = members.sortedWith(
+                compareByDescending<CapturedStream> { if (it.isMaster) 1 else 0 }
+                    .thenByDescending { if (it.isM3u8 || it.isMpd) 1 else 0 }
+                    .thenByDescending { qualityRank(it.qualityLabel) }
+                    .thenByDescending { it.sizeBytes }
+                    .thenByDescending { it.capturedAtMs }
+            )
+            val allJunk = sortedMembers.all { it.isSuspectedJunk }
+            val newestAt = sortedMembers.maxOf { it.capturedAtMs }
+            val oldestAt = sortedMembers.minOf { it.capturedAtMs }
+            var score = 0
+            if (!allJunk) score += 200
+            if (lockedKey != null && gKey == lockedKey) score += 500
+            if (activeGroup.isNotBlank() && gKey == activeGroup) score += 450
+            if (activeSrc.startsWith("http", true) && sortedMembers.any { it.url == activeSrc }) score += 500
+            if (playTs > 0L) {
+                val nearPlay = sortedMembers.any {
+                    it.capturedAtMs in (playTs - 5_000L)..(playTs + 10_000L)
+                }
+                if (nearPlay) score += 320
+            }
+            if (sortedMembers.any { it.isMaster }) score += 120
+            if (sortedMembers.any { it.isM3u8 || it.isMpd }) score += 60
+            if (sortedMembers.any { it.sizeBytes >= 15L * 1024L * 1024L }) score += 80
+            if (sortedMembers.all { it.isDrmHint }) score -= 90
+            score += ((newestAt - oldestAt).coerceAtMost(5_000L) / 1000L).toInt()
+
+            val matchedSubs = subsCopy.filter { sub ->
+                sub.groupKey == gKey ||
+                    (playTs > 0L && sub.capturedAtMs in (playTs - 6_000L)..(playTs + 15_000L)) ||
+                    (kotlin.math.abs(sub.capturedAtMs - newestAt) <= 12_000L)
+            }.distinctBy { it.url }
+
+            out.add(
+                VideoGroup(
+                    groupKey = gKey,
+                    streams = sortedMembers,
+                    subtitles = matchedSubs,
+                    score = score,
+                    isJunkGroup = allJunk,
+                )
+            )
+        }
+        return out.sortedWith(
+            compareBy<VideoGroup> { if (it.isJunkGroup) 1 else 0 }
+                .thenByDescending { it.score }
+                .thenByDescending { it.streams.maxOf { s -> s.capturedAtMs } }
+        )
+    }
+
+    private fun qualityRank(label: String): Int = when {
+        label.contains("4K", true) || label.contains("2160", true) -> 7
+        label.contains("1440", true) -> 6
+        label.contains("1080", true) -> 5
+        label.contains("720", true) -> 4
+        label.contains("480", true) -> 3
+        label.contains("360", true) -> 2
+        label.contains("240", true) -> 1
+        else -> 0
+    }
+
     private fun playVideo() {
-        val ref = pageUrl ?: webView.url
-        if (detectedVideos.isEmpty()) {
+        val groups = buildRankedGroups()
+        if (groups.isEmpty()) {
+            // On-demand scan: active DOM players first, then HTML/Performance fallback only if still empty
             webView.evaluateJavascript(VIDEO_SCAN_JS) { res ->
-                val urls = extractUrls(res)
-                if (urls.isEmpty()) {
-                    Toast.makeText(this, I18n.t("No video found on this page"), Toast.LENGTH_SHORT).show()
+                val urls = extractUrls(res).filterNot(::isAdOrBlockedMediaUrl)
+                if (urls.isNotEmpty()) {
+                    urls.forEach { maybeAddVideo(it) }
+                    launchPlayer(urls, pageUrl ?: webView.url)
                 } else {
-                    launchPlayer(urls, ref)
+                    webView.evaluateJavascript(VIDEO_SCAN_FALLBACK_JS) { fbRes ->
+                        val fbUrls = extractUrls(fbRes).filterNot(::isAdOrBlockedMediaUrl)
+                        if (fbUrls.isEmpty()) {
+                            showEmptyCaptureDialog()
+                        } else {
+                            launchPlayer(fbUrls, pageUrl ?: webView.url)
+                        }
+                    }
                 }
             }
-        } else {
-            launchPlayer(detectedVideos.toList(), ref)
+            return
         }
+        showCaptureSheet(groups)
+    }
+
+    private fun showEmptyCaptureDialog() {
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(I18n.t("No active video captured yet"))
+            .setMessage(
+                I18n.t("Start playing the video on the page, or arm the grabber so it locks onto the next Play tap.")
+            )
+            .create()
+        dlg.setView(
+            choiceBox(
+                I18n.t("\uD83C\uDFAF Arm grabber for next Play") to { armManualCapture() },
+                I18n.t("Cancel") to {},
+            ) { dlg.dismiss() }
+        )
+        dlg.show()
+    }
+
+    private fun showCaptureSheet(groups: List<VideoGroup>) {
+        val ref = pageUrl ?: webView.url
+        val primary = groups.firstOrNull { !it.isJunkGroup } ?: groups.first()
+        val others = groups.filter { it !== primary }
+        val otherCount = others.sumOf { it.streams.size }
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(
+                if (primary.isJunkGroup) I18n.t("Captured streams")
+                else I18n.t("Playing video (${primary.streams.size} link" +
+                    (if (primary.streams.size == 1) "" else "s") +
+                    (if (primary.subtitles.isNotEmpty()) " \u00B7 ${primary.subtitles.size} sub" else "") + ")")
+            )
+            .create()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = dp(14)
+            setPadding(pad, dp(8), pad, pad)
+        }
+
+        // Primary one-tap action: send the active video's master + all its qualities + matched subtitles
+        val allActiveLabel = if (primary.streams.size > 1) {
+            "\u25B6 Play all qualities (${primary.streams.size})" +
+                if (primary.subtitles.isNotEmpty()) " + ${primary.subtitles.size} sub" else ""
+        } else {
+            "\u25B6 Play ${primary.streams.first().qualityLabel}" +
+                if (primary.subtitles.isNotEmpty()) " + ${primary.subtitles.size} sub" else ""
+        }
+        root.addView(Button(this).apply {
+            text = allActiveLabel
+            setOnClickListener {
+                dlg.dismiss()
+                if (captureArmed) disarmManualCapture(showToast = false)
+                launchPlayerFromStreams(primary.streams, primary.subtitles, ref)
+            }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        fun addStreamButton(container: LinearLayout, s: CapturedStream, subs: List<CapturedSubtitle>) {
+            val host = urlHost(s.url)
+            val sizeTag = if (s.sizeBytes >= 1024L * 1024L) {
+                " \u00B7 ${s.sizeBytes / (1024L * 1024L)} MB"
+            } else ""
+            val drmTag = if (s.isDrmHint) " \u00B7 DRM" else ""
+            val junkTag = if (s.isSuspectedJunk) " \u00B7 Preview/Trailer" else ""
+            container.addView(Button(this).apply {
+                text = "${s.qualityLabel}$sizeTag$drmTag$junkTag\n$host"
+                textSize = 12f
+                isAllCaps = false
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                setOnClickListener {
+                    dlg.dismiss()
+                    if (captureArmed) disarmManualCapture(showToast = false)
+                    launchPlayerFromStreams(listOf(s), subs, ref)
+                }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+
+        // Individual quality/variant links for the active video
+        if (primary.streams.size > 1) {
+            primary.streams.forEach { s -> addStreamButton(root, s, primary.subtitles) }
+        }
+
+        // Collapsed bucket for trailers, previews, and other page links
+        if (otherCount > 0) {
+            val othersBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+            }
+            others.forEach { grp ->
+                grp.streams.forEach { s -> addStreamButton(othersBox, s, grp.subtitles) }
+            }
+            val toggleOthers = Button(this).apply {
+                text = "\u25BE Show other links / trailers ($otherCount)"
+                isAllCaps = false
+                setOnClickListener {
+                    if (othersBox.visibility == View.GONE) {
+                        othersBox.visibility = View.VISIBLE
+                        text = "\u25B4 Hide other links ($otherCount)"
+                    } else {
+                        othersBox.visibility = View.GONE
+                        text = "\u25BE Show other links / trailers ($otherCount)"
+                    }
+                }
+            }
+            root.addView(toggleOthers, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            root.addView(othersBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+
+        // Manual arm & clear controls
+        val actionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        actionsRow.addView(Button(this).apply {
+            text = if (captureArmed) I18n.t("Stop arm") else I18n.t("\uD83C\uDFAF Arm next Play")
+            isAllCaps = false
+            setOnClickListener {
+                dlg.dismiss()
+                if (captureArmed) disarmManualCapture(showToast = true) else armManualCapture()
+            }
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        actionsRow.addView(Button(this).apply {
+            text = I18n.t("Clear")
+            isAllCaps = false
+            setOnClickListener {
+                dlg.dismiss()
+                clearCapturedMedia(keepArmed = false)
+                Toast.makeText(this@WebViewActivity, I18n.t("Cleared captured links"), Toast.LENGTH_SHORT).show()
+            }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(actionsRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val scroll = android.widget.ScrollView(this).apply { addView(root) }
+        dlg.setView(scroll)
+        dlg.show()
     }
 
     private fun extractUrls(jsonArrayLiteral: String): List<String> {
@@ -1933,24 +2628,67 @@ class WebViewActivity : ComponentActivity() {
     }
 
     private fun launchPlayer(urls: List<String>, referer: String?) {
-        val unique = urls.distinct().filter { it.startsWith("http") }
+        val unique = urls.distinct().filter { it.startsWith("http", ignoreCase = true) }
+        if (unique.isEmpty()) {
+            Toast.makeText(this, I18n.t("No playable video found"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val streams: List<CapturedStream>
+        val subs: List<CapturedSubtitle>
+        synchronized(captureLock) {
+            streams = unique.map { u ->
+                capturedStreams[u] ?: CapturedStream(
+                    url = u,
+                    headers = emptyMap(),
+                    isM3u8 = u.contains(".m3u8", true),
+                    isMpd = u.contains(".mpd", true),
+                    isMaster = u.contains("master.m3u8", true) || u.contains(".mpd", true),
+                    isDrmHint = false,
+                    isSuspectedJunk = false,
+                    qualityLabel = inferQualityLabel(u, false, u.contains(".m3u8", true), u.contains(".mpd", true)),
+                    sizeBytes = -1L,
+                    capturedAtMs = System.currentTimeMillis(),
+                    groupKey = streamGroupKey(u),
+                )
+            }
+            subs = capturedSubtitles.values.toList()
+        }
+        launchPlayerFromStreams(streams, subs, referer)
+    }
+
+    private fun launchPlayerFromStreams(
+        streams: List<CapturedStream>,
+        subs: List<CapturedSubtitle>,
+        referer: String?,
+    ) {
+        val unique = streams.distinctBy { it.url }.filter { it.url.startsWith("http", ignoreCase = true) }
         if (unique.isEmpty()) {
             Toast.makeText(this, I18n.t("No playable video found"), Toast.LENGTH_SHORT).show()
             return
         }
         val cookie = runCatching {
-            unique.firstNotNullOfOrNull { CookieManager.getInstance().getCookie(it) }
+            unique.firstNotNullOfOrNull { CookieManager.getInstance().getCookie(it.url) }
         }.getOrNull()
         val defaultUa = (application as HikariApp).effectiveWebViewUa()
+        val subsArray = JSONArray()
+        subs.distinctBy { it.url }.forEach { s ->
+            subsArray.put(JSONObject().put("lang", s.lang).put("url", s.url))
+        }
+        val epSuffix = if (detectedSeason > 0 && detectedEpisode > 0) {
+            " \u00B7 S${detectedSeason}E${detectedEpisode}"
+        } else if (detectedEpisode > 0) {
+            " \u00B7 Ep ${detectedEpisode}"
+        } else ""
         val sources = JSONArray()
-        unique.forEach { u ->
-            val reqH = detectedHeaders[u]
-            val uRef = reqH?.entries?.firstOrNull { it.key.equals("Referer", true) }?.value
+        unique.forEach { s ->
+            val u = s.url
+            val reqH = s.headers
+            val uRef = reqH.entries.firstOrNull { it.key.equals("Referer", true) }?.value
                 ?.takeIf { it.isNotBlank() } ?: referer
-            val uOrigin = reqH?.entries?.firstOrNull { it.key.equals("Origin", true) }?.value
+            val uOrigin = reqH.entries.firstOrNull { it.key.equals("Origin", true) }?.value
                 ?.takeIf { it.isNotBlank() }
                 ?: uRef?.let { r -> runCatching { val uri = java.net.URI(r); "${uri.scheme}://${uri.host}" }.getOrNull() }
-            val uUa = reqH?.entries?.firstOrNull { it.key.equals("User-Agent", true) }?.value
+            val uUa = reqH.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
                 ?.takeIf { it.isNotBlank() } ?: defaultUa
             val uCookie = runCatching { CookieManager.getInstance().getCookie(u) }.getOrNull() ?: cookie
             val headers = JSONObject()
@@ -1958,20 +2696,12 @@ class WebViewActivity : ComponentActivity() {
             if (!uOrigin.isNullOrBlank()) headers.put("Origin", uOrigin)
             headers.put("User-Agent", uUa)
             if (!uCookie.isNullOrBlank()) headers.put("Cookie", uCookie)
-            val isM3u8 = detectedIsM3u8[u] == true || u.contains(".m3u8", true)
-            val isMpd = detectedIsMpd[u] == true || u.contains(".mpd", true)
-            val epSuffix = if (detectedSeason > 0 && detectedEpisode > 0) {
-                " · S${detectedSeason}E${detectedEpisode}"
-            } else if (detectedEpisode > 0) {
-                " · Ep ${detectedEpisode}"
-            } else ""
-            val subsArray = JSONArray()
-            detectedSubtitles.forEach { (sUrl, sLang) ->
-                subsArray.put(JSONObject().put("lang", sLang).put("url", sUrl))
-            }
+            val isM3u8 = s.isM3u8 || u.contains(".m3u8", true)
+            val isMpd = s.isMpd || u.contains(".mpd", true)
+            val drmTag = if (s.isDrmHint) " [DRM]" else ""
             sources.put(
                 JSONObject()
-                    .put("name", "Web · ${urlHost(u)}$epSuffix")
+                    .put("name", "${s.qualityLabel}$drmTag \u00B7 ${urlHost(u)}$epSuffix")
                     .put("url", u)
                     .put("headers", headers)
                     .put("isM3u8", isM3u8)
@@ -1982,7 +2712,7 @@ class WebViewActivity : ComponentActivity() {
         val fullTitle = if (detectedSeason > 0 && detectedEpisode > 0 &&
             !pageTitle.contains("S${detectedSeason}E${detectedEpisode}", ignoreCase = true)
         ) {
-            "$pageTitle · S${detectedSeason}E${detectedEpisode}"
+            "$pageTitle \u00B7 S${detectedSeason}E${detectedEpisode}"
         } else pageTitle
         startActivity(
             Intent(this, PlayerActivity::class.java).apply {
@@ -2062,21 +2792,76 @@ class WebViewActivity : ComponentActivity() {
         }
 
         @android.webkit.JavascriptInterface
-        fun foundSubtitle(url: String, lang: String) {
-            safe("foundSubtitle") {
-                if (autoCloseWhenCloudflarePassed || url.isBlank()) return@safe
-                if (url.startsWith("http", ignoreCase = true)) {
-                    detectedSubtitles.putIfAbsent(url.trim(), lang.ifBlank { "Sub" })
+        fun reportPlayback(
+            src: String,
+            durationSec: Double,
+            width: Int,
+            height: Int,
+            muted: Boolean,
+            loop: Boolean,
+            autoplay: Boolean,
+            playing: Boolean,
+        ) {
+            safe("reportPlayback") {
+                if (autoCloseWhenCloudflarePassed) return@safe
+                val now = System.currentTimeMillis()
+                val snap = PlaybackSnapshot(
+                    src = src.trim(),
+                    durationSec = durationSec,
+                    width = width,
+                    height = height,
+                    muted = muted,
+                    loop = loop,
+                    autoplay = autoplay,
+                    playing = playing,
+                    atMs = now,
+                )
+                val prev = activePlayback
+                val replace = prev == null ||
+                    !snap.isLikelyPreview() ||
+                    (prev.isLikelyPreview() && snap.durationSec >= prev.durationSec)
+                if (replace) {
+                    activePlayback = snap
+                    if (!snap.isLikelyPreview() && playing) {
+                        lastMainPlayAtMs = now
+                    }
                 }
+                if (snap.src.startsWith("http", ignoreCase = true) && !snap.isLikelyPreview()) {
+                    maybeAddVideo(snap.src)
+                }
+                updateVideoChipUi()
             }
         }
 
         @android.webkit.JavascriptInterface
-        fun foundVideo(url: String, referer: String, isM3u8: Boolean, isMpd: Boolean) {
+        fun foundSubtitle(url: String, lang: String) {
+            safe("foundSubtitle") {
+                if (autoCloseWhenCloudflarePassed || url.isBlank()) return@safe
+                addCapturedSubtitle(url, lang)
+            }
+        }
+
+        @android.webkit.JavascriptInterface
+        fun foundVideo(
+            url: String,
+            referer: String,
+            isM3u8: Boolean,
+            isMpd: Boolean,
+            isMaster: Boolean,
+            isDrmHint: Boolean,
+        ) {
             safe("foundVideo") {
                 if (autoCloseWhenCloudflarePassed || url.isBlank()) return@safe
+                if (isAdOrBlockedMediaUrl(url)) return@safe
                 val hdrs = if (referer.isNotBlank()) mapOf("Referer" to referer) else null
-                addConfirmedVideo(url, hdrs, isM3u8 = isM3u8, isMpd = isMpd)
+                addConfirmedVideo(
+                    url = url,
+                    headers = hdrs,
+                    isM3u8 = isM3u8,
+                    isMpd = isMpd,
+                    isMaster = isMaster,
+                    isDrmHint = isDrmHint,
+                )
             }
         }
 
@@ -2086,11 +2871,16 @@ class WebViewActivity : ComponentActivity() {
                 // Verification view exists only to pass the challenge — never
                 // hand a video off to the external player from it.
                 if (autoCloseWhenCloudflarePassed) return@safe
-                if (autoLaunched || url.isBlank()) return@safe
+                if (autoLaunched || url.isBlank() || isAdOrBlockedMediaUrl(url)) return@safe
                 autoLaunched = true
+                addConfirmedVideo(
+                    url = url,
+                    headers = pageUrl?.let { mapOf("Referer" to it) },
+                    isM3u8 = url.contains(".m3u8", true),
+                    isMpd = url.contains(".mpd", true),
+                )
                 runOnUiThread {
                     safe("stuckVideo.ui") {
-                        detectedVideos.add(url)
                         videoChip.text = "\u25B6 Opening external player…"
                         videoChip.visibility = View.VISIBLE
                         launchPlayer(listOf(url), pageUrl ?: webView.url)
@@ -2204,8 +2994,11 @@ class WebViewActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        armedDisarmRunnable?.let { verifyHandler.removeCallbacks(it) }
+        armedDisarmRunnable = null
         verifyHandler.removeCallbacksAndMessages(null)
         scanHandler.removeCallbacksAndMessages(null)
+        runCatching { probeExecutor.shutdownNow() }
         runCatching { popupChild?.destroy() }
         popupChild = null
         runCatching { CookieManager.getInstance().flush() }
@@ -2230,9 +3023,62 @@ class WebViewActivity : ComponentActivity() {
         private const val DESKTOP_CHROME_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+        private const val MAX_CAPTURED_STREAMS = 48
+        private const val MAX_CAPTURED_SUBS = 40
+        private const val MAX_PROBED_URLS = 200
+        private const val MIN_DIRECT_VIDEO_BYTES = 2_500_000L
+        private const val ARMED_GRACE_WINDOW_MS = 4_500L
+
         /** HLS/DASH/MP4 URLs ending the request path (optional query). */
         private val VIDEO_URL_RE =
-            Regex("""\.(m3u8|mpd|mp4)(\?[^\s"']*)?$""", RegexOption.IGNORE_CASE)
+            Regex("""\.(m3u8|mpd|mp4|mkv|webm)(\?[^\s"']*)?$""", RegexOption.IGNORE_CASE)
+
+        private val IGNORED_ASSET_EXT_RE =
+            Regex("""\.(js|mjs|css|png|jpg|jpeg|webp|gif|svg|woff|woff2|ttf|otf|ico|json|webmanifest|map|vtt|srt|ass|ssa|ttml|dfxp)$""", RegexOption.IGNORE_CASE)
+
+        private val SEGMENT_EXT_RE =
+            Regex("""\.(ts|m4s|m4f|cmfv|cmfa|f4s|aac|key)$""", RegexOption.IGNORE_CASE)
+
+        private val SUBTITLE_EXT_RE =
+            Regex("""\.(vtt|srt|ass|ssa|ttml|dfxp)$""", RegexOption.IGNORE_CASE)
+
+        private val SUB_LANG_RE = Regex(
+            """(?:^|[._-])(en|eng|english|hi|hin|hindi|ta|tam|tamil|te|tel|telugu|ml|mal|malayalam|kn|kan|kannada|bn|ben|bengali|es|spa|spanish|fr|fre|french|de|ger|german|ja|jpn|japanese|ko|kor|korean|zh|chi|chinese|ar|ara|arabic|pt|por|portuguese|ru|rus|russian|id|ind|indonesian|tr|tur|turkish)(?:[._-]|$)""",
+        )
+
+        private val GROUP_TAIL_RE = Regex(
+            """/(?:v\d+|a\d+|video|audio|sub|subs|subtitles|captions|tracks|hls|dash|media|rendition|quality|1080p|720p|480p|360p|2160p|4k)$""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val Q_4K_RE = Regex("""(?i)(?:^|[^0-9])(2160p?|4k|uhd)(?:[^a-z0-9]|$)""")
+        private val Q_1440_RE = Regex("""(?i)(?:^|[^0-9])(1440p?|2k)(?:[^a-z0-9]|$)""")
+        private val Q_1080_RE = Regex("""(?i)(?:^|[^0-9])(1080p?|fhd)(?:[^a-z0-9]|$)""")
+        private val Q_720_RE = Regex("""(?i)(?:^|[^0-9])(720p?|hd)(?:[^a-z0-9]|$)""")
+        private val Q_480_RE = Regex("""(?i)(?:^|[^0-9])(540p|480p?|sd)(?:[^a-z0-9]|$)""")
+        private val Q_360_RE = Regex("""(?i)(?:^|[^0-9])(360p?)(?:[^a-z0-9]|$)""")
+        private val Q_240_RE = Regex("""(?i)(?:^|[^0-9])(240p?)(?:[^a-z0-9]|$)""")
+
+        private val AD_HOST_RE = Regex(
+            """(^|\.)(doubleclick\.net|googlesyndication\.com|googleadservices\.com|imasdk\.googleapis\.com|pubads\.g\.doubleclick\.net|adsystem\.com|adnxs\.com|exoclick\.com|juicyads\.com|trafficjunky\.net|popads\.net|popcash\.net|propellerads\.com|springserve\.com|spotxchange\.com|spotx\.tv|fwmrm\.net|innovid\.com|teads\.tv|moatads\.com|2mdn\.net|adsrvr\.org|taboola\.com|outbrain\.com|rubiconproject\.com|openx\.net|criteo\.com)$""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val AD_MEDIA_URL_RE = Regex(
+            """(?i)(?:[/?&._-](?:vast|vmap|preroll|midroll|postroll|adbreak|adpod|adsource|adserver|adtag|ima3|bumper)[/?&._=-]|/(?:ads|ad|adverts|advertising)/)""",
+        )
+
+        private val TRAILER_PREVIEW_RE = Regex(
+            """(?i)(?:[/?&._-](?:trailer|trailers|preview|previews|teaser|promo|promos|hover|sample|bumper|intro|recap|clip|clips|short|shorts)[/?&._=-])""",
+        )
+
+        private val DRM_HINT_RE = Regex(
+            """(?i)(?:com\.widevine|com\.microsoft\.playready|edef8ba9-79d6-4ace-a3c8-27dcd51d21ed|contentprotection|cenc:pssh|#ext-x-key:.*(?:sample-aes|widevine|fairplay))""",
+        )
+
+        private val DRM_URL_HINT_RE = Regex(
+            """(?i)(?:widevine|playready|license|drm|cenc)""",
+        )
 
         /** Hides ad containers. HIDING (not removing) keeps page scripts that
          *  query these elements working, and videos are never touched — the
@@ -2516,21 +3362,36 @@ class WebViewActivity : ComponentActivity() {
             (function(){
               if(window.__hikariStreamHook)return;
               window.__hikariStreamHook=true;
+              var SEG_RE=/\.(ts|m4s|m4f|cmfv|cmfa|aac|key)(\?|#|$)/i;
+              var SUB_RE=/\.(vtt|srt|ass|ssa|ttml|dfxp)(\?|#|$)/i;
+              var DRM_RE=/com\.widevine|playready|contentprotection|cenc:pssh|#ext-x-key:.*(?:sample-aes|widevine|fairplay)/i;
               function report(url,ct,text){
                 try{
                   if(!url||typeof url!=='string'||url.indexOf('http')!==0)return;
+                  if(SEG_RE.test(url))return;
                   var c=(ct||'').toLowerCase();
                   var t=(text||'').trim();
-                  var isM3u8=t.indexOf('#EXTM3U')===0||c.indexOf('mpegurl')>=0||/\.m3u8(\?|$)/i.test(url);
-                  var isMpd=c.indexOf('dash+xml')>=0||t.indexOf('<MPD')>=0||t.indexOf('<mpd')>=0||/\.mpd(\?|$)/i.test(url);
-                  var isVid=c.indexOf('video/')>=0||/\.mp4(\?|$)/i.test(url);
+                  if(SUB_RE.test(url)||c.indexOf('text/vtt')>=0||c.indexOf('ttml+xml')>=0||t.indexOf('WEBVTT')===0){
+                    if(window.HikariBridge&&window.HikariBridge.foundSubtitle){
+                      window.HikariBridge.foundSubtitle(url,'');
+                    }
+                    return;
+                  }
+                  var isM3u8=t.indexOf('#EXTM3U')===0||c.indexOf('mpegurl')>=0||/\.m3u8(\?|#|$)/i.test(url);
+                  var isMpd=c.indexOf('dash+xml')>=0||t.indexOf('<MPD')>=0||t.indexOf('<mpd')>=0||/\.mpd(\?|#|$)/i.test(url);
+                  var isVid=c.indexOf('video/')>=0||/\.(mp4|mkv|webm)(\?|#|$)/i.test(url);
                   if(isM3u8||isMpd||isVid){
+                    var isMaster=(isM3u8&&(t.indexOf('#EXT-X-STREAM-INF')>=0||/master\.m3u8|playlist\.m3u8/i.test(url)))||isMpd;
+                    var isDrm=DRM_RE.test(t);
                     try{
                       window.__hikariCapturedStreams=window.__hikariCapturedStreams||[];
-                      if(window.__hikariCapturedStreams.indexOf(url)<0)window.__hikariCapturedStreams.push(url);
+                      if(window.__hikariCapturedStreams.indexOf(url)<0){
+                        window.__hikariCapturedStreams.push(url);
+                        if(window.__hikariCapturedStreams.length>40)window.__hikariCapturedStreams.shift();
+                      }
                     }catch(x){}
                     if(window.HikariBridge&&window.HikariBridge.foundVideo){
-                      window.HikariBridge.foundVideo(url,location.href||'',!!isM3u8,!!isMpd);
+                      window.HikariBridge.foundVideo(url,location.href||'',!!isM3u8,!!isMpd,!!isMaster,!!isDrm);
                     }
                   }
                 }catch(e){}
@@ -2542,15 +3403,18 @@ class WebViewActivity : ComponentActivity() {
                   return origFetch.apply(this,arguments).then(function(resp){
                     try{
                       var u=resp.url||reqUrl;
+                      if(!u||SEG_RE.test(u))return resp;
                       var ct=resp.headers?resp.headers.get('content-type'):'';
                       var c=(ct||'').toLowerCase();
-                      if(c.indexOf('mpegurl')>=0||c.indexOf('dash+xml')>=0||c.indexOf('video/')>=0){
+                      if(SUB_RE.test(u)||c.indexOf('text/vtt')>=0||c.indexOf('ttml+xml')>=0){
                         report(u,c,'');
-                      }else if(c.indexOf('text/')>=0||c.indexOf('octet-stream')>=0||c===''||/m3u8|playlist|master|manifest|proxy|stream/i.test(u)){
+                      }else if(c.indexOf('video/')>=0){
+                        report(u,c,'');
+                      }else if(c.indexOf('mpegurl')>=0||c.indexOf('dash+xml')>=0||c.indexOf('text/')>=0||c.indexOf('octet-stream')>=0||c===''||/m3u8|playlist|master|manifest|proxy|stream/i.test(u)){
                         resp.clone().text().then(function(txt){
                           if(txt&&txt.length<500000){
-                            var head=txt.slice(0,256);
-                            if(head.indexOf('#EXTM3U')>=0||head.indexOf('<MPD')>=0||head.indexOf('<mpd')>=0){
+                            var head=txt.slice(0,2048);
+                            if(head.indexOf('#EXTM3U')>=0||head.indexOf('<MPD')>=0||head.indexOf('<mpd')>=0||head.indexOf('WEBVTT')===0){
                               report(u,c,head);
                             }
                           }
@@ -2573,10 +3437,11 @@ class WebViewActivity : ComponentActivity() {
                   xhr.addEventListener('load',function(){
                     try{
                       var u=xhr.responseURL||xhr.__hikariUrl||'';
+                      if(!u||SEG_RE.test(u))return;
                       var ct=xhr.getResponseHeader('content-type')||'';
                       var txt='';
                       if(!xhr.responseType||xhr.responseType==='text'){
-                        txt=(xhr.responseText||'').slice(0,256);
+                        txt=(xhr.responseText||'').slice(0,2048);
                       }
                       report(u,ct,txt);
                     }catch(e){}
@@ -2584,6 +3449,45 @@ class WebViewActivity : ComponentActivity() {
                   return origSend.apply(this,arguments);
                 };
               }
+            })();
+        """.trimIndent()
+
+        /** Capture-phase <video> playback listener so Kotlin knows which video the user
+         *  actually started playing (duration, resolution, muted/loop preview flags, and <track> subs). */
+        private val PLAY_TRACKER_JS = """
+            (function(){
+              if(window.__hikariPlayTracker)return;
+              window.__hikariPlayTracker=true;
+              function inspectVideo(v,isPlaying){
+                try{
+                  if(!v||v.tagName!=='VIDEO')return;
+                  var src=v.currentSrc||v.src||(v.querySelector('source')&&v.querySelector('source').src)||'';
+                  var dur=(typeof v.duration==='number'&&isFinite(v.duration))?v.duration:0;
+                  var w=v.videoWidth||v.clientWidth||0;
+                  var h=v.videoHeight||v.clientHeight||0;
+                  var muted=!!v.muted;
+                  var loop=!!v.loop;
+                  var autoplay=!!v.autoplay;
+                  if(window.HikariBridge&&window.HikariBridge.reportPlayback){
+                    window.HikariBridge.reportPlayback(src,dur,w,h,muted,loop,autoplay,!!isPlaying);
+                  }
+                  if(window.HikariBridge&&window.HikariBridge.foundSubtitle){
+                    v.querySelectorAll('track').forEach(function(t){
+                      var tu=t.src||t.getAttribute('src')||'';
+                      if(tu&&tu.indexOf('http')===0){
+                        window.HikariBridge.foundSubtitle(tu,t.srclang||t.label||'Sub');
+                      }
+                    });
+                  }
+                }catch(e){}
+              }
+              ['play','playing','loadedmetadata','durationchange'].forEach(function(ev){
+                document.addEventListener(ev,function(e){
+                  if(e&&e.target&&e.target.tagName==='VIDEO'){
+                    inspectVideo(e.target,ev==='play'||ev==='playing'||(!e.target.paused&&!e.target.ended));
+                  }
+                },true);
+              });
             })();
         """.trimIndent()
 
@@ -2706,9 +3610,35 @@ class WebViewActivity : ComponentActivity() {
                 if(Array.isArray(window.__hikariCapturedStreams)){
                   window.__hikariCapturedStreams.forEach(function(u){addUrl(u);});
                 }
-                var html=(document.documentElement&&document.documentElement.innerHTML)||'';
-                var matches=html.match(re)||[];
-                for(var i=0;i<matches.length&&i<35;i++)addUrl(matches[i]);
+              }catch(e){}
+              return JSON.stringify(out);
+            })();
+        """.trimIndent()
+
+        /** On-demand fallback scan (only runs when user taps Grab with zero active captures). */
+        private val VIDEO_SCAN_FALLBACK_JS = """
+            (function(){
+              var out=[];
+              var re=/https?:\/\/[^\s"'<>\\]+?\.(?:m3u8|mpd|mp4|mkv|webm)(?:\?[^\s"'<>\\]*)?/gi;
+              try{
+                if(window.performance&&performance.getEntriesByType){
+                  performance.getEntriesByType('resource').forEach(function(r){
+                    var u=(r&&r.name)||'';
+                    if(u.indexOf('http')===0&&re.test(u)&&out.indexOf(u)<0){
+                      re.lastIndex=0;
+                      out.push(u);
+                    }
+                    re.lastIndex=0;
+                  });
+                }
+                if(out.length===0){
+                  var html=(document.documentElement&&document.documentElement.innerHTML)||'';
+                  var m=html.match(re)||[];
+                  for(var i=0;i<m.length&&i<15;i++){
+                    var u=m[i].replace(/\\u002F/gi,'/').replace(/\\\//g,'/').replace(/&amp;/g,'&').trim();
+                    if(u.indexOf('http')===0&&out.indexOf(u)<0)out.push(u);
+                  }
+                }
               }catch(e){}
               return JSON.stringify(out);
             })();
