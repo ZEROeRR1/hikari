@@ -15,8 +15,15 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.app.DownloadManager
+import android.os.Build
+import android.os.Environment
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
+import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -24,6 +31,12 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.ScriptHandler
+import androidx.webkit.UserAgentMetadata
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import java.lang.ref.WeakReference
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -62,8 +75,15 @@ class WebViewActivity : ComponentActivity() {
     private lateinit var rootView: LinearLayout
     private var contentFrame: FrameLayout? = null
     private var mouseMode = false
-    private var desktopSiteMode = false
+    @Volatile private var desktopSiteMode = false
     private var userManuallyZoomed = false
+    private var docStartScriptsRegistered = false
+    private val docStartHandlers = ArrayList<ScriptHandler>(6)
+    private var oauthPromptedHost: String? = null
+    private val detectedChromeFullVersion: String by lazy { resolveInstalledChromeVersion() }
+    private val detectedChromeMajorVersion: String by lazy {
+        detectedChromeFullVersion.substringBefore('.').ifBlank { "134" }
+    }
     private var cursorView: View? = null
     private var cursorX = 0f
     private var cursorY = 0f
@@ -269,16 +289,285 @@ class WebViewActivity : ComponentActivity() {
         desktopSitePrefs.edit().putStringSet("hosts", cur).apply()
     }
 
+    private fun resolveInstalledChromeVersion(): String {
+        val pkgVer = runCatching {
+            WebViewCompat.getCurrentWebViewPackage(this)?.versionName
+        }.getOrNull()
+        if (!pkgVer.isNullOrBlank() && CHROME_VER_NUM_RE.matches(pkgVer.trim())) {
+            return pkgVer.trim()
+        }
+        val stockUa = runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull().orEmpty()
+        CHROME_IN_UA_RE.find(stockUa)?.groupValues?.getOrNull(1)?.let { return it }
+        return FALLBACK_CHROME_VERSION
+    }
+
+    private fun cleanMobileUa(): String {
+        val base = (application as HikariApp).effectiveWebViewUa()
+        return base
+            .replace("; wv", "")
+            .replace(WEBVIEW_VERSION_TOKEN_RE, "")
+            .replace(MULTI_SPACE_RE, " ")
+            .trim()
+    }
+
+    private fun buildDesktopUa(): String =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$detectedChromeFullVersion Safari/537.36"
+
+    private fun effectiveUaFor(desktop: Boolean): String =
+        if (desktop) buildDesktopUa() else cleanMobileUa()
+
+    @Suppress("DEPRECATION")
+    private fun applyBrowserIdentity(target: WebView, desktop: Boolean) {
+        val ws = target.settings
+        ws.userAgentString = effectiveUaFor(desktop)
+        ws.useWideViewPort = true
+        ws.loadWithOverviewMode = true
+        runCatching {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                WebSettingsCompat.setRequestedWithHeaderOriginAllowList(ws, emptySet())
+            }
+        }
+        runCatching {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
+                val major = detectedChromeMajorVersion
+                val full = detectedChromeFullVersion
+                val brands = listOf(
+                    UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Google Chrome")
+                        .setMajorVersion(major)
+                        .setFullVersion(full)
+                        .build(),
+                    UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Chromium")
+                        .setMajorVersion(major)
+                        .setFullVersion(full)
+                        .build(),
+                    UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Not_A Brand")
+                        .setMajorVersion("24")
+                        .setFullVersion("24.0.0.0")
+                        .build(),
+                )
+                val meta = UserAgentMetadata.Builder()
+                    .setBrandVersionList(brands)
+                    .setFullVersion(full)
+                    .setPlatform(if (desktop) "Windows" else "Android")
+                    .setPlatformVersion(
+                        if (desktop) "10.0.0" else Build.VERSION.RELEASE.orEmpty().ifBlank { "14.0.0" }
+                    )
+                    .setArchitecture(if (desktop) "x86" else "")
+                    .setModel(if (desktop) "" else Build.MODEL.orEmpty())
+                    .setMobile(!desktop)
+                    .setBitness(if (desktop) 64 else UserAgentMetadata.BITNESS_DEFAULT)
+                    .setWow64(false)
+                    .build()
+                WebSettingsCompat.setUserAgentMetadata(ws, meta)
+            }
+        }
+    }
+
+    private fun registerDocumentStartScripts() {
+        docStartHandlers.forEach { runCatching { it.remove() } }
+        docStartHandlers.clear()
+        docStartScriptsRegistered = false
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
+        val allOrigins = setOf("*")
+        runCatching {
+            // Browser compat shim runs on every page (including CF verification) before <head> JS
+            docStartHandlers += WebViewCompat.addDocumentStartJavaScript(webView, BROWSER_COMPAT_SHIM_JS, allOrigins)
+            if (!autoCloseWhenCloudflarePassed) {
+                docStartHandlers += WebViewCompat.addDocumentStartJavaScript(webView, SMART_SHIELD_JS, allOrigins)
+                docStartHandlers += WebViewCompat.addDocumentStartJavaScript(webView, AD_CLEAN_JS, allOrigins)
+                docStartHandlers += WebViewCompat.addDocumentStartJavaScript(webView, STREAM_HOOK_JS, allOrigins)
+                docStartHandlers += WebViewCompat.addDocumentStartJavaScript(webView, PLAY_TRACKER_JS, allOrigins)
+            }
+            docStartScriptsRegistered = true
+        }.onFailure {
+            docStartHandlers.forEach { h -> runCatching { h.remove() } }
+            docStartHandlers.clear()
+            docStartScriptsRegistered = false
+        }
+    }
+
+    private fun installServiceWorkerAdFilter() {
+        activeSwActivity = WeakReference(this)
+        runCatching {
+            ServiceWorkerController.getInstance().setServiceWorkerClient(object : ServiceWorkerClient() {
+                override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+                    val act = activeSwActivity?.get() ?: return null
+                    val u = request.url.toString()
+                    val host = request.url.host ?: return null
+                    if (act.isCloudflareInfra(u)) return null
+                    if (AdBlocker.matches(host, act.whitelistDomains)) return null
+                    if (act.isMediaRequest(request)) return null
+                    if (AdBlocker.matches(host, act.blockedDomains) ||
+                        AdBlocker.matchesPattern(request, act.currentPageHost()) ||
+                        act.isKnownAdNetworkRequest(u, host, false)
+                    ) {
+                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
+                    return null
+                }
+            })
+        }
+    }
+
+    private fun installDownloadHandler() {
+        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, contentLength ->
+            if (url.isNullOrBlank() || !url.startsWith("http", ignoreCase = true)) return@setDownloadListener
+            if (isAdOrBlockedMediaUrl(url) || PromoGuard.isDonationUrl(url)) return@setDownloadListener
+            val low = url.lowercase()
+            val mimeLow = mimeType?.lowercase().orEmpty()
+            val isStream = mimeLow.startsWith("video/") || mimeLow.contains("mpegurl") ||
+                mimeLow.contains("dash+xml") || VIDEO_URL_RE.containsMatchIn(low)
+            if (isStream) {
+                val hdrs = buildMap {
+                    pageUrl?.takeIf { it.isNotBlank() }?.let { put("Referer", it) }
+                    userAgent?.takeIf { it.isNotBlank() }?.let { put("User-Agent", it) }
+                }
+                addConfirmedVideo(
+                    url = url,
+                    headers = hdrs,
+                    isM3u8 = mimeLow.contains("mpegurl") || low.contains(".m3u8"),
+                    isMpd = mimeLow.contains("dash+xml") || low.contains(".mpd"),
+                    sizeBytes = contentLength,
+                )
+                playVideo()
+                return@setDownloadListener
+            }
+            val fileName = runCatching {
+                URLUtil.guessFileName(url, contentDisposition, mimeType)
+            }.getOrDefault("download")
+            val sizeNote = if (contentLength >= 1024L * 1024L) {
+                " (${contentLength / (1024L * 1024L)} MB)"
+            } else if (contentLength >= 1024L) {
+                " (${contentLength / 1024L} KB)"
+            } else ""
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                AlertDialog.Builder(this@WebViewActivity)
+                    .setTitle(I18n.t("Download file?"))
+                    .setMessage("$fileName$sizeNote")
+                    .setPositiveButton(I18n.t("Download")) { _, _ ->
+                        enqueueSystemDownload(url, fileName, userAgent, mimeType)
+                    }
+                    .setNegativeButton(I18n.t("Cancel"), null)
+                    .show()
+            }
+        }
+    }
+
+    private fun enqueueSystemDownload(
+        url: String,
+        fileName: String,
+        userAgent: String?,
+        mimeType: String?,
+    ) {
+        runCatching {
+            val req = DownloadManager.Request(Uri.parse(url)).apply {
+                setTitle(fileName)
+                setDescription(urlHost(url))
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                if (!mimeType.isNullOrBlank()) setMimeType(mimeType)
+                val ua = userAgent?.takeIf { it.isNotBlank() } ?: effectiveUaFor(desktopSiteMode)
+                addRequestHeader("User-Agent", ua)
+                pageUrl?.takeIf { it.isNotBlank() }?.let { addRequestHeader("Referer", it) }
+                runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { addRequestHeader("Cookie", it) }
+                runCatching {
+                    setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                }.onFailure {
+                    setDestinationInExternalFilesDir(
+                        this@WebViewActivity,
+                        Environment.DIRECTORY_DOWNLOADS,
+                        fileName,
+                    )
+                }
+            }
+            val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+            dm.enqueue(req)
+            Toast.makeText(this, I18n.t("Downloading $fileName…"), Toast.LENGTH_SHORT).show()
+        }.onFailure {
+            Toast.makeText(this, I18n.t("Download failed to start"), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun handleNonHttpScheme(request: WebResourceRequest): Boolean {
+        val rawUrl = request.url.toString()
+        val scheme = request.url.scheme?.lowercase().orEmpty()
+        if (scheme == "http" || scheme == "https") return false
+        if (scheme == "about" || scheme == "javascript" || scheme == "blob" || scheme == "data") {
+            return false
+        }
+        if (scheme == "intent") {
+            runCatching {
+                val parsed = Intent.parseUri(rawUrl, Intent.URI_INTENT_SCHEME)
+                val fallback = parsed.getStringExtra("browser_fallback_url")
+                if (!fallback.isNullOrBlank() && fallback.startsWith("http", ignoreCase = true)) {
+                    val fbHost = normalizedHost(fallback).orEmpty()
+                    if (!PromoGuard.isDonationUrl(fallback) && !isSilentAdRedirect(fallback, fbHost)) {
+                        val cur = currentPageHost()
+                        if (cur == null || isSameSite(fbHost, cur) || !redirectProtection) {
+                            runOnUiThread { runCatching { webView.loadUrl(fallback) } }
+                        } else if (request.hasGesture()) {
+                            askRedirectPermission(fallback, fbHost)
+                        }
+                    }
+                    return true
+                }
+                val pkg = parsed.`package`.orEmpty().lowercase()
+                // Never let ad scripts silently hijack into Play Store
+                if (pkg == "com.android.vending" || pkg.contains("ad")) return true
+                if (request.hasGesture() && !redirectProtection) {
+                    parsed.addCategory(Intent.CATEGORY_BROWSABLE)
+                    parsed.component = null
+                    parsed.selector = null
+                    startActivity(parsed)
+                }
+            }
+            return true
+        }
+        if (scheme == "mailto" || scheme == "tel" || scheme == "sms" || scheme == "magnet") {
+            if (request.hasGesture()) {
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW, request.url)) }
+            }
+            return true
+        }
+        // Swallow unknown custom schemes cleanly instead of showing ERR_UNKNOWN_URL_SCHEME
+        return true
+    }
+
+    private fun maybeOfferExternalOAuth(url: String?) {
+        val u = url ?: return
+        val host = normalizedHost(u) ?: return
+        if (host != "accounts.google.com") return
+        if (oauthPromptedHost == host) return
+        if (!u.contains("oauth", true) && !u.contains("signin", true) && !u.contains("ServiceLogin", true)) return
+        oauthPromptedHost = host
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            AlertDialog.Builder(this@WebViewActivity)
+                .setTitle(I18n.t("Google Sign-In"))
+                .setMessage(
+                    I18n.t("Google often blocks sign-in inside in-app WebViews. If it shows an error, open this login in your external browser.")
+                )
+                .setPositiveButton(I18n.t("Open in browser")) { _, _ ->
+                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u))) }
+                }
+                .setNegativeButton(I18n.t("Stay here"), null)
+                .show()
+        }
+    }
+
     private fun applyDesktopUaForUrl(rawUrl: String?, reloadIfChanged: Boolean = false) {
         val wantDesktop = desktopSiteMode || isDesktopHostSaved(rawUrl)
         val prevDesktop = desktopSiteMode
         desktopSiteMode = wantDesktop
-        val targetUa = if (wantDesktop) DESKTOP_CHROME_UA else (application as HikariApp).effectiveWebViewUa()
+        val targetUa = effectiveUaFor(wantDesktop)
         val uaChanged = webView.settings.userAgentString != targetUa || prevDesktop != wantDesktop
-        webView.settings.userAgentString = targetUa
-        webView.settings.useWideViewPort = true
-        webView.settings.loadWithOverviewMode = true
-        runCatching { popupChild?.settings?.userAgentString = targetUa }
+        applyBrowserIdentity(webView, wantDesktop)
+        popupChild?.let { runCatching { applyBrowserIdentity(it, wantDesktop) } }
         applyDesktopScale()
         if (reloadIfChanged && uaChanged) {
             webView.reload()
@@ -923,6 +1212,7 @@ class WebViewActivity : ComponentActivity() {
         setupWebView(startUrl)
     }
 
+    @Suppress("DEPRECATION")
     private fun setupWebView(startUrl: String) {
         val ws = webView.settings
         ws.javaScriptEnabled = true
@@ -932,6 +1222,9 @@ class WebViewActivity : ComponentActivity() {
         ws.javaScriptCanOpenWindowsAutomatically = true
         ws.allowFileAccess = true
         ws.allowContentAccess = true
+        ws.allowFileAccessFromFileURLs = false
+        ws.allowUniversalAccessFromFileURLs = false
+        ws.setGeolocationEnabled(false)
         ws.setSupportZoom(true)
         ws.builtInZoomControls = true
         ws.displayZoomControls = false
@@ -941,7 +1234,13 @@ class WebViewActivity : ComponentActivity() {
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
         ws.offscreenPreRaster = true
-        ws.userAgentString = (application as HikariApp).effectiveWebViewUa()
+
+        // Apply saved Desktop mode + matching Client Hints BEFORE the very first request
+        desktopSiteMode = isDesktopHostSaved(startUrl)
+        applyBrowserIdentity(webView, desktopSiteMode)
+        registerDocumentStartScripts()
+        installServiceWorkerAdFilter()
+        installDownloadHandler()
 
         CookieManager.getInstance().apply {
             setAcceptCookie(true)
@@ -953,16 +1252,17 @@ class WebViewActivity : ComponentActivity() {
                 view: WebView?,
                 request: WebResourceRequest
             ): Boolean {
-                if (PromoGuard.isDonationUrl(request.url.toString())) {
-                    showBlockedToast("Blocked a donation page")
-                    return true
-                }
                 if (addonConfig) {
                     val install = addonInstallUrl(request.url.toString())
                     if (install != null) {
                         finishWithManifest(install)
                         return true
                     }
+                }
+                if (handleNonHttpScheme(request)) return true
+                if (PromoGuard.isDonationUrl(request.url.toString())) {
+                    showBlockedToast("Blocked a donation page")
+                    return true
                 }
                 if (!verifyAllowRedirects && !addonConfig) {
                     if (autoCloseWhenCloudflarePassed && request.isForMainFrame &&
@@ -1086,9 +1386,12 @@ class WebViewActivity : ComponentActivity() {
                     runCatching { view?.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }
                     zoomOutDesktopToFit()
                 }
-                if (!autoCloseWhenCloudflarePassed && !isSiteAdWhitelisted(url)) {
-                    runCatching { view?.evaluateJavascript(SMART_SHIELD_JS, null) }
-                    runCatching { view?.evaluateJavascript(AD_CLEAN_JS, null) }
+                if (!docStartScriptsRegistered) {
+                    runCatching { view?.evaluateJavascript(BROWSER_COMPAT_SHIM_JS, null) }
+                    if (!autoCloseWhenCloudflarePassed && !isSiteAdWhitelisted(url)) {
+                        runCatching { view?.evaluateJavascript(SMART_SHIELD_JS, null) }
+                        runCatching { view?.evaluateJavascript(AD_CLEAN_JS, null) }
+                    }
                 }
             }
 
@@ -1111,13 +1414,11 @@ class WebViewActivity : ComponentActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 pageUrl = url
                 userManuallyZoomed = false
+                videoPlaying = false
                 val savedForHost = isDesktopHostSaved(url)
                 if (savedForHost != desktopSiteMode) {
                     desktopSiteMode = savedForHost
-                    val targetUa = if (desktopSiteMode) DESKTOP_CHROME_UA else (application as HikariApp).effectiveWebViewUa()
-                    webView.settings.userAgentString = targetUa
-                    webView.settings.useWideViewPort = true
-                    webView.settings.loadWithOverviewMode = true
+                    applyBrowserIdentity(webView, desktopSiteMode)
                     applyDesktopScale()
                 }
                 clearCapturedMedia(keepArmed = false)
@@ -1128,23 +1429,22 @@ class WebViewActivity : ComponentActivity() {
                 if (desktopSiteMode) {
                     runCatching { view?.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }
                 }
-                if (!autoCloseWhenCloudflarePassed) {
-                    if (!isSiteAdWhitelisted(url)) {
-                        runCatching { view?.evaluateJavascript(SMART_SHIELD_JS, null) }
-                        runCatching { view?.evaluateJavascript(AD_CLEAN_JS, null) }
+                if (!docStartScriptsRegistered) {
+                    runCatching { view?.evaluateJavascript(BROWSER_COMPAT_SHIM_JS, null) }
+                    if (!autoCloseWhenCloudflarePassed) {
+                        if (!isSiteAdWhitelisted(url)) {
+                            runCatching { view?.evaluateJavascript(SMART_SHIELD_JS, null) }
+                            runCatching { view?.evaluateJavascript(AD_CLEAN_JS, null) }
+                        }
+                        runCatching { view?.evaluateJavascript(STREAM_HOOK_JS, null) }
+                        runCatching { view?.evaluateJavascript(PLAY_TRACKER_JS, null) }
                     }
-                    runCatching { view?.evaluateJavascript(STREAM_HOOK_JS, null) }
-                    runCatching { view?.evaluateJavascript(PLAY_TRACKER_JS, null) }
                 }
                 scanHandler.removeCallbacksAndMessages(null)
                 progressBar.visibility = View.VISIBLE
                 blockedToastShown = false
-                // The "allow the redirect that was just blocked" offer belongs
-                // to the page it was made on (see [lastBlockedRedirectUrl]).
                 lastBlockedRedirectUrl = null
                 lastBlockedRedirectHost = null
-                // Userscripts declaring @run-at document-start run before the
-                // page's own scripts.
                 if (UserscriptManager.isLoaded() && url != null) {
                     for (js in UserscriptManager.scriptsFor(url, atStart = true)) {
                         runCatching { view?.evaluateJavascript(js, null) }
@@ -1155,9 +1455,9 @@ class WebViewActivity : ComponentActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 pageUrl = url
                 progressBar.visibility = View.GONE
-                // The popup relay child (if any) served its purpose — free it.
                 popupChild?.let { runCatching { it.destroy() } }
                 popupChild = null
+                maybeOfferExternalOAuth(url)
                 if (UserscriptManager.isLoaded() && url != null) {
                     for (js in UserscriptManager.scriptsFor(url, atStart = false)) {
                         runCatching { view?.evaluateJavascript(js, null) }
@@ -1167,11 +1467,16 @@ class WebViewActivity : ComponentActivity() {
                     view?.evaluateJavascript(DESKTOP_VIEWPORT_JS, null)
                     zoomOutDesktopToFit()
                 }
-                if (!autoCloseWhenCloudflarePassed && !isSiteAdWhitelisted(url)) {
-                    view?.evaluateJavascript(SMART_SHIELD_JS, null)
-                    view?.evaluateJavascript(AD_CLEAN_JS, null)
+                if (!docStartScriptsRegistered) {
+                    view?.evaluateJavascript(BROWSER_COMPAT_SHIM_JS, null)
+                    if (!autoCloseWhenCloudflarePassed && !isSiteAdWhitelisted(url)) {
+                        view?.evaluateJavascript(SMART_SHIELD_JS, null)
+                        view?.evaluateJavascript(AD_CLEAN_JS, null)
+                    }
                 }
-                view?.evaluateJavascript(PROMO_CLEAN_JS, null)
+                if (!isSiteAdWhitelisted(url)) {
+                    view?.evaluateJavascript(PROMO_CLEAN_JS, null)
+                }
                 if (autoCloseWhenCloudflarePassed) {
                     videoChip.visibility = View.GONE
                     if (translateEnabled) view?.evaluateJavascript(TRANSLATE_JS, null)
@@ -1179,40 +1484,35 @@ class WebViewActivity : ComponentActivity() {
                     pollCloudflarePass()
                     return
                 }
-                view?.evaluateJavascript(STREAM_HOOK_JS, null)
-                view?.evaluateJavascript(PLAY_TRACKER_JS, null)
+                if (!docStartScriptsRegistered) {
+                    view?.evaluateJavascript(STREAM_HOOK_JS, null)
+                    view?.evaluateJavascript(PLAY_TRACKER_JS, null)
+                }
                 view?.evaluateJavascript(VIDEO_POLYFILL_JS, null)
                 view?.evaluateJavascript(STUCK_MONITOR_JS, null)
                 updateVideoChipUi()
                 if (translateEnabled) view?.evaluateJavascript(TRANSLATE_JS, null)
                 injectElementBlocker(view)
+                // Single lightweight post-load scan (replaces the old 2.5s infinite polling loop;
+                // active video/subtitle/playback state is now event-driven via PLAY_TRACKER_JS & STREAM_HOOK_JS).
                 scanRunnable?.let { scanHandler.removeCallbacks(it) }
-                val r = object : Runnable {
-                    override fun run() {
-                        val v = webView
-                        if (v == null) return
-                        v.evaluateJavascript(STUCK_MONITOR_JS, null)
-                        v.evaluateJavascript(PLAY_TRACKER_JS, null)
-                        updateEpisodeFromUrl(pageUrl ?: v.url)
-                        v.evaluateJavascript(SUBTITLE_SCAN_JS) { subRes ->
-                            extractSubtitlePairs(subRes).forEach { (sUrl, sLang) ->
-                                addCapturedSubtitle(sUrl, sLang)
-                            }
+                val r = Runnable {
+                    if (isFinishing || isDestroyed) return@Runnable
+                    updateEpisodeFromUrl(pageUrl ?: webView.url)
+                    webView.evaluateJavascript(SUBTITLE_SCAN_JS) { subRes ->
+                        extractSubtitlePairs(subRes).forEach { (sUrl, sLang) ->
+                            addCapturedSubtitle(sUrl, sLang)
                         }
-                        if (!captureArmed) {
-                            v.evaluateJavascript(VIDEO_SCAN_JS) { res ->
-                                for (u in extractUrls(res)) maybeAddVideo(u)
-                            }
+                    }
+                    if (!captureArmed) {
+                        webView.evaluateJavascript(VIDEO_SCAN_JS) { res ->
+                            for (u in extractUrls(res)) maybeAddVideo(u)
                         }
-                        v.evaluateJavascript(VIDEO_PLAYING_JS) { res ->
-                            videoPlaying = res?.trim()?.trim('"') == "true"
-                        }
-                        scanHandler.postDelayed(this, 2500)
                     }
                 }
                 runCatching { view?.evaluateJavascript(CLIENT_ERROR_GUARD_JS, null) }
                 scanRunnable = r
-                scanHandler.postDelayed(r, 1500)
+                scanHandler.postDelayed(r, 1200)
             }
 
             override fun onRenderProcessGone(
@@ -1241,6 +1541,57 @@ class WebViewActivity : ComponentActivity() {
         })
 
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+                val resources = request.resources ?: run {
+                    runCatching { request.deny() }
+                    return
+                }
+                // Auto-grant Widevine / EME DRM so OTT sites (Hotstar, Disney+, Prime, Zee5, etc.) play cleanly
+                if (resources.size == 1 && resources[0] == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID) {
+                    runCatching { request.grant(resources) }
+                    return
+                }
+                val drmRes = resources.filter { it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID }
+                val sensitive = resources.filter {
+                    it == PermissionRequest.RESOURCE_AUDIO_CAPTURE ||
+                        it == PermissionRequest.RESOURCE_VIDEO_CAPTURE
+                }
+                if (sensitive.isEmpty()) {
+                    runCatching {
+                        if (drmRes.isNotEmpty()) request.grant(drmRes.toTypedArray()) else request.deny()
+                    }
+                    return
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) {
+                        runCatching { request.deny() }
+                        return@runOnUiThread
+                    }
+                    val host = request.origin?.host ?: currentPageHost() ?: "This site"
+                    val what = sensitive.joinToString(" & ") {
+                        if (it == PermissionRequest.RESOURCE_VIDEO_CAPTURE) "Camera" else "Microphone"
+                    }
+                    AlertDialog.Builder(this@WebViewActivity)
+                        .setTitle(I18n.t("Allow $what?"))
+                        .setMessage(I18n.t("$host wants to access your $what."))
+                        .setPositiveButton(I18n.t("Allow")) { _, _ ->
+                            runCatching { request.grant((drmRes + sensitive).toTypedArray()) }
+                        }
+                        .setNegativeButton(I18n.t("Deny")) { _, _ ->
+                            runCatching {
+                                if (drmRes.isNotEmpty()) request.grant(drmRes.toTypedArray()) else request.deny()
+                            }
+                        }
+                        .setOnCancelListener {
+                            runCatching {
+                                if (drmRes.isNotEmpty()) request.grant(drmRes.toTypedArray()) else request.deny()
+                            }
+                        }
+                        .show()
+                }
+            }
+
             override fun onCreateWindow(
                 view: WebView?,
                 isDialog: Boolean,
@@ -1261,7 +1612,10 @@ class WebViewActivity : ComponentActivity() {
                     setBackgroundColor(0xFF000000.toInt())
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
-                    settings.userAgentString = if (desktopSiteMode) DESKTOP_CHROME_UA else (application as HikariApp).effectiveWebViewUa()
+                    settings.allowFileAccessFromFileURLs = false
+                    settings.allowUniversalAccessFromFileURLs = false
+                    applyBrowserIdentity(this, desktopSiteMode)
+                    runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, true) }
                     webViewClient = object : WebViewClient() {
                         private var relayed = false
 
@@ -1579,12 +1933,9 @@ class WebViewActivity : ComponentActivity() {
         val activeUrl = pageUrl ?: webView.url ?: startUrl
         val hostLabel = normalizedHost(activeUrl)
         setDesktopHostSaved(activeUrl, nextState)
-        val baseUa = (application as HikariApp).effectiveWebViewUa()
-        webView.settings.userAgentString = if (nextState) DESKTOP_CHROME_UA else baseUa
-        webView.settings.useWideViewPort = true
-        webView.settings.loadWithOverviewMode = true
+        applyBrowserIdentity(webView, nextState)
         applyDesktopScale()
-        runCatching { popupChild?.settings?.userAgentString = webView.settings.userAgentString }
+        popupChild?.let { runCatching { applyBrowserIdentity(it, nextState) } }
         val msg = if (nextState) {
             if (hostLabel != null) "Desktop site ON for $hostLabel (remembered)"
             else I18n.t("Desktop site ON")
@@ -2840,6 +3191,20 @@ class WebViewActivity : ComponentActivity() {
         }
 
         @android.webkit.JavascriptInterface
+        fun isDesktopMode(): Boolean = desktopSiteMode
+
+        @android.webkit.JavascriptInterface
+        fun chromeVersion(): String = detectedChromeFullVersion
+
+        @android.webkit.JavascriptInterface
+        fun isAdWhitelisted(host: String): Boolean {
+            if (autoCloseWhenCloudflarePassed) return true
+            val h = host.trim().trimEnd('.').lowercase()
+            if (h.isBlank()) return false
+            return AdBlocker.matches(h, whitelistDomains)
+        }
+
+        @android.webkit.JavascriptInterface
         fun reportPlayback(
             src: String,
             durationSec: Double,
@@ -2852,6 +3217,7 @@ class WebViewActivity : ComponentActivity() {
         ) {
             safe("reportPlayback") {
                 if (autoCloseWhenCloudflarePassed) return@safe
+                videoPlaying = playing
                 val now = System.currentTimeMillis()
                 val snap = PlaybackSnapshot(
                     src = src.trim(),
@@ -3046,6 +3412,9 @@ class WebViewActivity : ComponentActivity() {
         armedDisarmRunnable = null
         verifyHandler.removeCallbacksAndMessages(null)
         scanHandler.removeCallbacksAndMessages(null)
+        docStartHandlers.forEach { runCatching { it.remove() } }
+        docStartHandlers.clear()
+        if (activeSwActivity?.get() === this) activeSwActivity = null
         runCatching { probeExecutor.shutdownNow() }
         runCatching { popupChild?.destroy() }
         popupChild = null
@@ -3068,8 +3437,85 @@ class WebViewActivity : ComponentActivity() {
 
         private const val MAX_RENDER_RESTARTS = 1
 
-        private const val DESKTOP_CHROME_UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        private const val FALLBACK_CHROME_VERSION = "134.0.0.0"
+
+        @Volatile
+        private var activeSwActivity: WeakReference<WebViewActivity>? = null
+
+        private val CHROME_VER_NUM_RE = Regex("""^\d+\.\d+\.\d+\.\d+$""")
+        private val CHROME_IN_UA_RE = Regex("""Chrome/(\d+\.\d+\.\d+\.\d+)""")
+        private val WEBVIEW_VERSION_TOKEN_RE = Regex("""\bVersion/\d+\.\d+\s*""")
+        private val MULTI_SPACE_RE = Regex("""\s{2,}""")
+
+        /** Runs at real document-start before page JS: exposes window.chrome, hides webdriver,
+         *  and keeps navigator.platform + navigator.userAgentData aligned with Mobile/Desktop mode. */
+        private val BROWSER_COMPAT_SHIM_JS = """
+            (function(){
+              if(window.__hikariBrowserCompat)return;
+              window.__hikariBrowserCompat=true;
+              try{
+                if(!window.chrome){
+                  Object.defineProperty(window,'chrome',{
+                    value:{
+                      runtime:{},
+                      loadTimes:function(){return {};},
+                      csi:function(){return {};},
+                      app:{isInstalled:false}
+                    },
+                    configurable:true,
+                    writable:true
+                  });
+                }
+              }catch(_){}
+              try{
+                if(navigator.webdriver){
+                  Object.defineProperty(navigator,'webdriver',{get:function(){return false;},configurable:true});
+                }
+              }catch(_){}
+              try{
+                var B=window.HikariBridge;
+                var isDesk=!!(B&&B.isDesktopMode&&B.isDesktopMode());
+                var full=(B&&B.chromeVersion&&B.chromeVersion())||'134.0.0.0';
+                var maj=full.split('.')[0]||'134';
+                if(isDesk){
+                  Object.defineProperty(navigator,'platform',{get:function(){return 'Win32';},configurable:true});
+                }
+                var brands=[
+                  {brand:'Google Chrome',version:maj},
+                  {brand:'Chromium',version:maj},
+                  {brand:'Not_A Brand',version:'24'}
+                ];
+                var fullList=[
+                  {brand:'Google Chrome',version:full},
+                  {brand:'Chromium',version:full},
+                  {brand:'Not_A Brand',version:'24.0.0.0'}
+                ];
+                var plat=isDesk?'Windows':'Android';
+                var uad={
+                  brands:brands,
+                  mobile:!isDesk,
+                  platform:plat,
+                  getHighEntropyValues:function(hints){
+                    var res={
+                      brands:brands,
+                      mobile:!isDesk,
+                      platform:plat,
+                      platformVersion:isDesk?'10.0.0':'14.0.0',
+                      architecture:isDesk?'x86':'arm',
+                      bitness:isDesk?'64':'64',
+                      model:'',
+                      uaFullVersion:full,
+                      fullVersionList:fullList,
+                      wow64:false
+                    };
+                    return Promise.resolve(res);
+                  },
+                  toJSON:function(){return {brands:brands,mobile:!isDesk,platform:plat};}
+                };
+                Object.defineProperty(navigator,'userAgentData',{get:function(){return uad;},configurable:true});
+              }catch(_){}
+            })();
+        """.trimIndent()
 
         private const val MAX_CAPTURED_STREAMS = 48
         private const val MAX_CAPTURED_SUBS = 40
@@ -3208,6 +3654,7 @@ class WebViewActivity : ComponentActivity() {
         private val SMART_SHIELD_JS = """
             (function(){
               if(window.__hikariSmartShield)return;
+              try{if(window.HikariBridge&&window.HikariBridge.isAdWhitelisted&&window.HikariBridge.isAdWhitelisted(location.hostname||''))return;}catch(_){}
               window.__hikariSmartShield=true;
               var HOST=(location.hostname||'').toLowerCase();
               function baseDomain(h){
@@ -3481,6 +3928,7 @@ class WebViewActivity : ComponentActivity() {
         private val AD_CLEAN_JS = """
             (function(){
               if(window.__hikariAdCleanV2)return;
+              try{if(window.HikariBridge&&window.HikariBridge.isAdWhitelisted&&window.HikariBridge.isAdWhitelisted(location.hostname||''))return;}catch(_){}
               window.__hikariAdCleanV2=true;
 
               var CSS_RULES='[id^="google_ads"],.adsbygoogle,ins.adsbygoogle,[class*="adsense"],[class*="advert"],[id*="advert"],'+
@@ -4118,73 +4566,87 @@ class WebViewActivity : ComponentActivity() {
                   }
                 }catch(e){}
               }
-              ['play','playing','loadedmetadata','durationchange'].forEach(function(ev){
+              ['play','playing','pause','ended','loadedmetadata','durationchange'].forEach(function(ev){
                 document.addEventListener(ev,function(e){
                   if(e&&e.target&&e.target.tagName==='VIDEO'){
-                    inspectVideo(e.target,ev==='play'||ev==='playing'||(!e.target.paused&&!e.target.ended));
+                    var playingNow=(ev==='play'||ev==='playing')||(!e.target.paused&&!e.target.ended&&ev!=='pause'&&ev!=='ended');
+                    inspectVideo(e.target,playingNow);
                   }
                 },true);
               });
             })();
         """.trimIndent()
 
+        /** Lazy HLS polyfill: zero CDN traffic and zero polling unless an unplayable .m3u8 <video> appears. */
         private val VIDEO_POLYFILL_JS = """
             (function(){
               if(window.__hikariHlsInit)return;
               window.__hikariHlsInit=true;
-              function attach(v){
+              var loadingHls=false;
+              function needsHls(v){
                 try{
-                  // Play inline instead of fullscreen — some players never
-                  // start when the WebView tries to promote them.
                   v.setAttribute('playsinline','');
                   v.setAttribute('webkit-playsinline','');
-                  if(v.__hikariHlsAttached)return;
+                  if(v.__hikariHlsAttached)return null;
                   var src=v.currentSrc||v.src||(v.querySelector('source')&&v.querySelector('source').src)||(v.getAttribute('data-src')||'');
-                  if(!src||src.indexOf('.m3u8')<0)return;
-                  if(src.indexOf('blob:')===0)return;
-                  if(v.canPlayType('application/vnd.apple.mpegurl'))return;
-                  if(!window.Hls||!window.Hls.isSupported())return;
+                  if(!src||src.indexOf('.m3u8')<0||src.indexOf('blob:')===0)return null;
+                  if(v.canPlayType&&v.canPlayType('application/vnd.apple.mpegurl'))return null;
+                  return src;
+                }catch(_){return null;}
+              }
+              function attach(v){
+                var src=needsHls(v);
+                if(!src)return;
+                if(!window.Hls){ensureLib();return;}
+                if(!window.Hls.isSupported())return;
+                try{
                   var hls=new window.Hls({enableWorker:true,lowLatencyMode:true});
                   hls.loadSource(src);
                   hls.attachMedia(v);
                   v.__hikariHlsAttached=hls;
-                }catch(e){}
+                }catch(_){}
               }
               function scan(){
                 try{
-                  var vs=document.querySelectorAll('video');
+                  var vs=document.getElementsByTagName('video');
                   for(var i=0;i<vs.length;i++)attach(vs[i]);
-                  var ss=document.querySelectorAll('video source');
-                  for(var i=0;i<ss.length;i++){
-                    var s=ss[i];
-                    if(s.src&&s.src.indexOf('.m3u8')>=0&&s.parentElement)attach(s.parentElement);
-                  }
-                }catch(e){}
+                }catch(_){}
               }
-              function boot(){
-                scan();
-                setInterval(scan,2000);
-                try{
-                  new MutationObserver(scan).observe(document.body||document.documentElement,{childList:true,subtree:true});
-                }catch(e){}
-              }
-              if(window.Hls){boot();}
-              else{
-                var tried=[];
-                function loadLib(src){
-                  if(tried.indexOf(src)>=0)return;
-                  tried.push(src);
+              function ensureLib(){
+                if(loadingHls||window.Hls)return;
+                loadingHls=true;
+                var urls=[
+                  'https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js',
+                  'https://unpkg.com/hls.js@1.5.13/dist/hls.min.js'
+                ];
+                var idx=0;
+                function next(){
+                  if(window.Hls||idx>=urls.length)return;
                   var s=document.createElement('script');
-                  s.src=src;
+                  s.src=urls[idx++];
                   s.async=true;
-                  s.onload=function(){boot();};
-                  s.onerror=function(){};
-                  document.head.appendChild(s);
+                  s.onload=function(){scan();};
+                  s.onerror=next;
+                  (document.head||document.documentElement).appendChild(s);
                 }
-                loadLib('https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js');
-                setTimeout(function(){loadLib('https://unpkg.com/hls.js@1.5.13/dist/hls.min.js');},3500);
-                setTimeout(function(){loadLib('https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.13/hls.min.js');},7000);
+                next();
               }
+              scan();
+              var timer=null;
+              try{
+                new MutationObserver(function(muts){
+                  for(var i=0;i<muts.length;i++){
+                    var added=muts[i].addedNodes;
+                    for(var j=0;j<added.length;j++){
+                      var n=added[j];
+                      if(n.nodeType===1&&(n.tagName==='VIDEO'||n.tagName==='SOURCE'||(n.getElementsByTagName&&n.getElementsByTagName('video').length>0))){
+                        if(!timer)timer=setTimeout(function(){timer=null;scan();},150);
+                        return;
+                      }
+                    }
+                  }
+                }).observe(document.body||document.documentElement,{childList:true,subtree:true});
+              }catch(_){}
             })();
         """.trimIndent()
 
@@ -4296,52 +4758,44 @@ class WebViewActivity : ComponentActivity() {
             })();
         """.trimIndent()
 
-        private val VIDEO_PLAYING_JS = """
-            (function(){
-              try{
-                var vs=document.querySelectorAll('video');
-                for(var i=0;i<vs.length;i++){
-                  var v=vs[i];
-                  if(v&&!v.paused&&!v.ended&&v.readyState>=2&&v.currentTime>0)return 'true';
-                }
-              }catch(e){}
-              return 'false';
-            })();
-        """.trimIndent()
 
+        /** Event-driven stuck-video detector (zero polling). */
         private val STUCK_MONITOR_JS = """
             (function(){
               if(window.__hikariStuckMon)return;
               window.__hikariStuckMon=true;
-              var state=new Map();
-              var FIRE_AFTER=9000;
-              function fire(v,src){
-                if(v.__hikariStuckFired)return;
-                v.__hikariStuckFired=true;
-                try{HikariBridge.stuckVideo(src);}catch(e){}
+              var timers=new WeakMap();
+              function clearT(v){
+                var t=timers.get(v);
+                if(t){clearTimeout(t);timers.delete(v);}
               }
-              function tick(){
-                try{
-                  document.querySelectorAll('video').forEach(function(v){
-                    try{
-                      var src=v.currentSrc||v.src||(v.querySelector('source')&&v.querySelector('source').src)||'';
-                      if(!src||src.indexOf('http')!==0){state.delete(v);return;}
-                      var prev=v.__hikariSrc;
-                      if(prev!==src){v.__hikariSrc=src;v.__hikariStuckFired=false;state.delete(v);}
-                      var stuck=(v.error!==null)||(!v.paused&&v.readyState<2&&!v.videoWidth);
-                      if(stuck){
-                        var st=state.get(v);
-                        if(!st){st={since:Date.now()};state.set(v,st);}
-                        if(Date.now()-st.since>=FIRE_AFTER)fire(v,src);
-                      }else{
-                        state.delete(v);
-                      }
-                    }catch(e){}
-                  });
-                }catch(e){}
+              function arm(v,delay){
+                if(!v||v.tagName!=='VIDEO')return;
+                var src=v.currentSrc||v.src||(v.querySelector('source')&&v.querySelector('source').src)||'';
+                if(!src||src.indexOf('http')!==0){clearT(v);return;}
+                if(v.__hikariSrc!==src){v.__hikariSrc=src;v.__hikariStuckFired=false;clearT(v);}
+                if(v.__hikariStuckFired||timers.has(v))return;
+                timers.set(v,setTimeout(function(){
+                  timers.delete(v);
+                  if(v.__hikariStuckFired)return;
+                  if(v.error!==null||(!v.paused&&v.readyState<2&&!v.videoWidth)){
+                    v.__hikariStuckFired=true;
+                    try{HikariBridge.stuckVideo(src);}catch(_){}
+                  }
+                },delay));
               }
-              setInterval(tick,2000);
-              tick();
+              ['error','stalled','waiting'].forEach(function(ev){
+                document.addEventListener(ev,function(e){
+                  if(e&&e.target&&e.target.tagName==='VIDEO'){
+                    arm(e.target,ev==='error'?2000:9000);
+                  }
+                },true);
+              });
+              ['playing','canplay','pause','ended'].forEach(function(ev){
+                document.addEventListener(ev,function(e){
+                  if(e&&e.target&&e.target.tagName==='VIDEO')clearT(e.target);
+                },true);
+              });
             })();
         """.trimIndent()
 
@@ -4509,9 +4963,14 @@ class WebViewActivity : ComponentActivity() {
                   highlight(el);
                 }
               },true);
-              try{new MutationObserver(hideAll).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}
-              hideAll();
-              setInterval(hideAll,500);
+              var hideTimer=null;
+              function scheduleHide(){
+                if(!window.__hikariBlocks||window.__hikariBlocks.length===0)return;
+                if(hideTimer)return;
+                hideTimer=setTimeout(function(){hideTimer=null;hideAll();},150);
+              }
+              try{new MutationObserver(scheduleHide).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}
+              if(window.__hikariBlocks&&window.__hikariBlocks.length>0)hideAll();
             })();
         """.trimIndent()
 
