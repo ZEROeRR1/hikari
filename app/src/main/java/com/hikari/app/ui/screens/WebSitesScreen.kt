@@ -76,9 +76,12 @@ import kotlinx.coroutines.launch
 @Composable
 fun WebSitesScreen(nav: NavHostController) {
     val context = LocalContext.current
+    val app = context.applicationContext as com.hikari.app.HikariApp
     val scope = rememberCoroutineScope()
     val vm: ExtensionsViewModel = viewModel()
     val sites by vm.sites.collectAsState()
+    val websitesTabFlow = remember { app.store.websitesTabFlow() }
+    val onTaskbar by websitesTabFlow.collectAsState(initial = false)
     var query by remember { mutableStateOf("") }
     var showAdd by remember { mutableStateOf(false) }
     var siteName by remember { mutableStateOf("") }
@@ -132,14 +135,16 @@ fun WebSitesScreen(nav: NavHostController) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(start = 6.dp, end = 16.dp, top = 8.dp),
+                .padding(start = if (onTaskbar) 16.dp else 6.dp, end = 16.dp, top = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = { nav.popBackStack() }) {
-                Icon(
-                    Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = tr("Back"),
-                )
+            if (!onTaskbar) {
+                IconButton(onClick = { nav.popBackStack() }) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = tr("Back"),
+                    )
+                }
             }
             Column(Modifier.weight(1f)) {
                 Text(
