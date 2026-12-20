@@ -192,6 +192,7 @@ class AppStore(private val ctx: Context) {
         val MANGA_TAB = booleanPreferencesKey("showMangaTab")
         val STATS_TAB = booleanPreferencesKey("showStatsTab")
         val TELEGRAM_TAB = booleanPreferencesKey("showTelegramTab")
+        val WEBSITES_TAB = booleanPreferencesKey("showWebsitesTab")
         /** The Telegram channels the Telegram tab browses, as JSON. */
         val TELEGRAM_CHANNELS = stringPreferencesKey("telegramChannels")
         val TELEGRAM_LINKS = stringPreferencesKey("telegramLinks")
@@ -2446,6 +2447,18 @@ fun searchExceptionOnFlow(): Flow<Boolean> =
 
     suspend fun setTelegramTab(shown: Boolean) {
         write("TELEGRAM_TAB") { it[K.TELEGRAM_TAB] = shown }
+    }
+
+    // ---- The Websites tab (off by default; Settings → Taskbar buttons) ----
+
+    /** True when the Websites button has been switched on in the taskbar settings. */
+    fun websitesTabFlow(): Flow<Boolean> =
+        store.data.map { it[K.WEBSITES_TAB] ?: false }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    suspend fun websitesTab(): Boolean = websitesTabFlow().first()
+
+    suspend fun setWebsitesTab(shown: Boolean) {
+        write("WEBSITES_TAB") { it[K.WEBSITES_TAB] = shown }
     }
 
     fun telegramChannelsFlow(): Flow<String> =
