@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.VideoLibrary
@@ -866,6 +867,7 @@ val BottomTabs = listOf(
     // page about what you have already watched, not something to browse to.
     BottomTab(Routes.STATS, "Stats", Icons.Filled.BarChart),
     BottomTab(Routes.TELEGRAM, "Telegram", Icons.Filled.Send),
+    BottomTab(Routes.WEBSITES, "Websites", Icons.Filled.Public),
     BottomTab(Routes.EXTENSIONS, "Extensions", Icons.Filled.Extension),
     BottomTab(Routes.SETTINGS, "Settings", Icons.Filled.Settings),
 )
@@ -901,12 +903,15 @@ fun AppRoot(themeKey: String = HikariThemeMode.DEFAULT.key) {
     val statsTabOn by statsTabFlow.collectAsState(initial = false)
     val telegramTabFlow = remember { app.store.telegramTabFlow() }
     val telegramTabOn by telegramTabFlow.collectAsState(initial = true)
+    val websitesTabFlow = remember { app.store.websitesTabFlow() }
+    val websitesTabOn by websitesTabFlow.collectAsState(initial = false)
     val visibleTabs: Set<String> = buildSet {
         addAll(hiddenTabs)
         if (!iptvTabOn) add(Routes.IPTV)
         if (!mangaTabOn) add(Routes.MANGA)
         if (!statsTabOn) add(Routes.STATS)
         if (!telegramTabOn) add(Routes.TELEGRAM)
+        if (!websitesTabOn) add(Routes.WEBSITES)
     }
     // How the bar itself is drawn (Settings → App Layout → Taskbar & navigation).
     val navStyleFlow = remember { app.store.navStyleFlow() }
