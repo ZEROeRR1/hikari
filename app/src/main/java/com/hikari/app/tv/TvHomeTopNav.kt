@@ -60,7 +60,7 @@ import kotlinx.coroutines.launch
  * round icon buttons plus the profile avatar on the right.
  *
  * TV FIX: this ONE bar now serves every main tab. The Home screen draws it with
- * its own right-hand buttons ([TvHomeTopNav]); every other tab (Schedule, Music,
+ * its own right-hand buttons ([TvHomeTopNav]); every other tab (Schedule,
  * My Stuff, Search, Settings...) gets it from AppRoot ([TvTabTopBar]) — so the
  * old side rail never comes back after a tab is chosen from the bar.
  *
@@ -194,9 +194,9 @@ fun TvHomeTopNav(
 }
 
 /**
- * The same bar for every OTHER main tab (Schedule, Search, Music, My Stuff,
+ * The same bar for every OTHER main tab (Schedule, Search, My Stuff,
  * Settings, ...). AppRoot draws it over the page instead of the old side rail.
- * [activeRoute] is the lit tab (use [TV_MUSIC_ROUTE] while the music layer is up).
+ * [activeRoute] is the lit tab.
  */
 @Composable
 fun TvTabTopBar(
@@ -315,7 +315,6 @@ private class TvTopTab(
 private val TvTopTextTabs = listOf(
     TvTopTab(Routes.HOME, label = "Home"),
     TvTopTab(Routes.ANIME_CALENDAR, label = "Schedule"),
-    TvTopTab(TV_MUSIC_ROUTE, label = "Music"),
     TvTopTab(Routes.LIBRARY, label = "My Stuff"),
 )
 
