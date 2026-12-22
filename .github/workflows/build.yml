@@ -128,56 +128,6 @@ jobs:
             fi
           fi
 
-      - name: Cache sherpa-onnx AAR
-        uses: actions/cache@v4
-        with:
-          path: app/libs/sherpa-onnx.aar
-          key: sherpa-onnx-v1.13.8
-
-      - name: Fetch sherpa-onnx AAR (AI Dub TTS engine)
-        run: |
-          mkdir -p app/libs
-          if [ ! -f app/libs/sherpa-onnx.aar ] || [ ! -s app/libs/sherpa-onnx.aar ]; then
-            rm -f app/libs/sherpa-onnx.aar
-            for i in 1 2 3 4 5 6 7 8; do
-              echo "sherpa AAR download attempt $i/8 (curl)..."
-              curl -L --fail --retry 5 --retry-delay 10 --connect-timeout 30 --max-time 600 -o app/libs/sherpa-onnx.aar \
-                https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-1.13.8.aar && break
-              echo "curl attempt $i failed, trying wget..."
-              wget -O app/libs/sherpa-onnx.aar \
-                https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-1.13.8.aar && break || true
-              echo "sherpa AAR download attempt $i failed, retrying in 30s..."
-              sleep 30
-            done
-          fi
-          ls -la app/libs/sherpa-onnx.aar
-          SIZE=$(stat -c%s app/libs/sherpa-onnx.aar 2>/dev/null || echo 0)
-          if [ "$SIZE" -lt 10000000 ]; then
-            echo "::error::sherpa-onnx.aar is only $SIZE bytes (expected ~50MB) - download is truncated."
-            exit 1
-          fi
-
-      - name: Check the sherpa-onnx AAR has the Dub classes
-        run: |
-          set -e
-          unzip -p app/libs/sherpa-onnx.aar classes.jar > /tmp/sherpa-classes.jar
-          LIST=$(unzip -l /tmp/sherpa-classes.jar)
-          bad=0
-          for C in OfflineTts OfflineTtsConfig OfflineTtsModelConfig OfflineTtsVitsModelConfig \
-                   OfflineTtsKokoroModelConfig OfflineTtsPocketModelConfig GenerationConfig; do
-            if ! echo "$LIST" | grep -q "com/k2fsa/sherpa/onnx/$C.class"; then
-              echo "::error::sherpa-onnx AAR has no class '$C' - Dub audio needs sherpa-onnx 1.12.24 or newer (this build uses 1.13.8)."
-              bad=1
-            fi
-          done
-          for C in SpeakerEmbeddingExtractor SpeakerEmbeddingExtractorConfig OfflineRecognizer OfflineStream Vad; do
-            if ! echo "$LIST" | grep -q "com/k2fsa/sherpa/onnx/$C.class"; then
-              echo "::warning::sherpa-onnx AAR has no class '$C' - the voice scan / subtitle-from-voice will not work."
-            fi
-          done
-          if [ "$bad" -ne 0 ]; then exit 1; fi
-          echo "sherpa-onnx AAR has the Dub classes."
-
       - name: Build APKs (release)
         env:
           GIT_SHA: ${{ github.sha }}
