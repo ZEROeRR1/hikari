@@ -196,8 +196,6 @@ class HikariApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        // The offline-voice helper process (NeuralTtsService, Dub audio) needs none of the app start-up.
-        if (runCatching { java.io.File("/proc/self/cmdline").readText().trim('\u0000').endsWith(":neuraltts") }.getOrDefault(false)) return
         instance = this
         runCatching { okhttp3.OkHttp.initialize(this) }
         // CloudStream parity: NewPipe-powered plugins need a downloader
