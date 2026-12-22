@@ -124,9 +124,6 @@ import com.hikari.app.download.DownloadKind
 import com.hikari.app.download.DownloadStatus
 import com.hikari.app.download.DownloadTask
 import com.hikari.app.download.DownloadsRepository
-import com.hikari.app.dub.AiDubLangs
-import com.hikari.app.dub.AiDubManager
-import com.hikari.app.dub.HardSubDub
 import com.hikari.app.i18n.I18n
 import com.hikari.app.net.Http
 import com.hikari.app.net.NetTuning
@@ -308,33 +305,6 @@ class PlayerActivity : ComponentActivity() {
     private var player: ExoPlayer? = null
     private var playerView: PlayerView? = null
 
-    /** AI Dub: speaks subtitles (or burned-in on-video text) in the dub
-     *  language with a device or Piper voice, ducking server audio. One
-     *  instance for the whole player so every server switch, re-prepare and
-     *  dialog rebuild reaches the same state. Set in onCreate — never in a
-     *  field initializer (the Activity has no Context until attach). */
-    private lateinit var aiDub: AiDubManager
-    private var aiDubSavedVolume = 1f
-    private var hardSubDub: HardSubDub? = null
-    private var aiDubSheet: Dialog? = null
-
-    /** Second listener, never folded into [listener]: dub + hardsubs only. */
-    private val aiDubListener = object : Player.Listener {
-        override fun onCues(cues: List<Cue>) {
-            aiDub.onProviderCues(cues.lastOrNull()?.text?.toString().orEmpty())
-        }
-        override fun onIsPlayingChanged(isPlaying: Boolean) {
-            aiDub.onPlayingChanged(isPlaying)
-            hardSubDub?.onPlayingChanged(isPlaying)
-        }
-        override fun onPositionDiscontinuity(
-            oldPosition: Player.PositionInfo,
-            newPosition: Player.PositionInfo,
-            reason: Int,
-        ) {
-            if (reason == Player.DISCONTINUITY_REASON_SEEK) aiDub.onSeek()
-        }
-    }
 
     /**
      * Smooth playback at FULL quality: the picture is never stepped down — no
@@ -1808,442 +1778,6 @@ class PlayerActivity : ComponentActivity() {
      *  when the player closes. */
     private val userSubs = mutableListOf<UserSubtitle>()
 
-    // ── Dub audio (translate the subtitle and speak it) ───────────────────
-    // Self-contained feature, see com.hikari.app.dub.* . It reads the subtitle
-    // that is switched on, translates each line when it is about to be needed,
-    // voices it (Google Translate voice online, phone voice offline) with a
-    // different pitch / speed per character, and plays it in time with the
-    // video, lowering the original sound while it speaks.
-    private val dubEngineLazy: Lazy<com.hikari.app.dub.DubEngine> = lazy {
-        com.hikari.app.dub.DubEngine(
-            context = applicationContext,
-            scope = lifecycleScope,
-            positionMs = { player?.currentPosition ?: 0L },
-            isPlaying = { player?.isPlaying == true },
-            offsetMs = { subtitleOffsetMs },
-            setOriginalVolume = { v -> runCatching { player?.volume = v } },
-            onStatus = { msg -> showDubToast(msg) },
-            holdVideo = { runCatching { player?.pause() } },
-            releaseVideo = { runCatching { player?.play() } },
-        )
-    }
-    private val dubEngine: com.hikari.app.dub.DubEngine get() = dubEngineLazy.value
-
-    /** True only when Dub audio was ever created AND is running now (never creates it). */
-    private fun dubEngineRunning(): Boolean = dubEngineLazy.isInitialized() && dubEngineLazy.value.active
-
-    /**
-     * Dub audio and AI Dub are two separate dub systems and must never speak at the same time
-     * (two voices on top of each other, two fights over the video volume). Turning one on turns
-     * the other one off.
-     */
-    private fun stopDubAudio() {
-        // The person stopped the dub on purpose (or switched to AI Dub): it must not come back by
-        // itself, neither after another server nor the next time this video is opened.
-        val stopKey = dubSaveKey()
-        dubStoppedForKey = stopKey
-        runCatching { com.hikari.app.dub.DubStore.clearResume(applicationContext, stopKey) }
-        dubRun = null
-        dubResumeJob?.cancel()
-        dubResumeJob = null
-        dubScanJob?.cancel()
-        dubScanJob = null
-        if (dubEngineLazy.isInitialized()) runCatching { dubEngineLazy.value.stop() }
-        runCatching { player?.removeListener(dubCueListener) }
-    }
-
-    private fun stopAiDub() {
-        if (!::aiDub.isInitialized) return
-        val wasOn = aiDub.enabled
-        if (wasOn) {
-            aiDub.enabled = false
-            aiDub.save()
-        }
-        aiDub.stopSpeech(clearInput = true)
-        hardSubDub?.onPlayingChanged(false)
-        // AI Dub lowers the video volume while it speaks: give it back.
-        if (wasOn) runCatching { player?.volume = aiDubSavedVolume }
-    }
-
-    /** The dub popup that is on screen now. A new one REPLACES it, so a burst of
-     *  dub messages can never queue up and appear one after another. */
-    private var dubToast: android.widget.Toast? = null
-
-    private fun showDubToast(msg: String) {
-        runCatching { dubToast?.cancel() }
-        dubToast = android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG)
-            .also { it.show() }
-    }
-
-    /** LIVE mode: hands the caption that is on screen to the dub engine. Only
-     *  attached while a dub of an in-video subtitle track is running. */
-    private val dubCueListener = object : androidx.media3.common.Player.Listener {
-        override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
-            val text = cueGroup.cues
-                .mapNotNull { it.text?.toString()?.trim() }
-                .filter { it.isNotEmpty() }
-                .joinToString("\n")
-            dubEngine.feedLive(text.ifEmpty { null })
-        }
-    }
-
-    /**
-     * Finds the subtitle the person has switched on, so they never have to pick
-     * it again. A track that came from a file / addon / upload has its text in
-     * memory (exact timing); a track that lives inside the video has no file,
-     * so it is read live as the captions are shown. Null = captions are off.
-     */
-    private fun dubPlan(): com.hikari.app.dub.DubPlan? {
-        val p = player ?: return null
-        if (p.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)) return null
-        var fmt: androidx.media3.common.Format? = null
-        for (g in p.currentTracks.groups) {
-            if (g.type != C.TRACK_TYPE_TEXT) continue
-            for (i in 0 until g.length) {
-                if (g.isTrackSelected(i)) fmt = g.getTrackFormat(i)
-            }
-        }
-        val f = fmt ?: return null
-        val fLabel = f.label.orEmpty()
-        val fLang = f.language.orEmpty()
-        val shown = listOf(fLang, fLabel).filter { it.isNotBlank() }.joinToString(" · ")
-            .ifBlank { "Subtitle" }
-        fun langMatch(a: String, b: String) =
-            a.isBlank() || b.isBlank() || a.equals(b, true) || a.take(2).equals(b.take(2), true)
-
-        // 1) a subtitle the person uploaded
-        if (fLabel.isNotEmpty()) {
-            userSubs.firstOrNull { it.label == fLabel }?.let {
-                return com.hikari.app.dub.DubPlan(shown, it.text, live = false)
-            }
-        }
-        // 2) a provider / addon subtitle whose text was downloaded
-        val all = (sources.getOrNull(currentIndex)?.subtitles.orEmpty() + addonSubs).distinctBy { it.url }
-        val withText = all.filter { subtitleRawCache[it.url] != null }
-        val hit = withText.firstOrNull { fLabel.isNotEmpty() && it.name == fLabel && langMatch(it.lang, fLang) }
-            ?: withText.filter { it.name.isBlank() && langMatch(it.lang, fLang) }.singleOrNull()
-        if (hit != null) {
-            return com.hikari.app.dub.DubPlan(shown, subtitleRawCache[hit.url], live = false)
-        }
-        // 3) a track inside the video: read it as the captions appear
-        val mime = f.sampleMimeType.orEmpty()
-        val picture = mime == "application/pgs" || mime == "application/dvbsubs" ||
-            mime == "application/vobsub"
-        return com.hikari.app.dub.DubPlan(shown, null, live = true, imageBased = picture)
-    }
-
-    private fun showDubDialog() {
-        com.hikari.app.dub.DubDialog.show(
-            activity = this,
-            engine = dubEngine,
-            plan = dubPlan(),
-            onUpload = { externalSubLauncher?.launch(arrayOf("*/*")) },
-            onGenerate = { generateSubtitleFromVoice() },
-            onStop = { stopDubAudio() },
-            onStart = { lang, mode, duck, multi ->
-                val plan = dubPlan()
-                if (plan != null && !plan.imageBased) {
-                    // Dub audio takes over from AI Dub (never both at once).
-                    stopAiDub()
-                    player?.removeListener(dubCueListener)
-                    dubScanJob?.cancel()
-                    dubScanJob = null
-                    dubResumeJob?.cancel()
-                    dubResumeJob = null
-                    dubRawText = plan.raw
-                    val cues = plan.raw
-                        ?.let { com.hikari.app.dub.SubtitleCues.parse(it, multi) }
-                        .orEmpty()
-                    val live = plan.raw == null
-                    if (multi && !live && cues.size >= 3 && com.hikari.app.dub.DubPrefs.scan(this)) {
-                        startDubWithScan(cues, lang, mode, duck, multi)
-                    } else {
-                        beginDub(cues, lang, mode, duck, multi, live, null)
-                    }
-                }
-            },
-        )
-    }
-
-    /** Starts the dub engine (with or without the result of the voice scan). */
-    private fun beginDub(
-        cues: List<com.hikari.app.dub.DubCue>,
-        lang: String,
-        mode: com.hikari.app.dub.VoiceMode,
-        duck: Float,
-        multi: Boolean,
-        live: Boolean,
-        scan: com.hikari.app.dub.VoiceScanResult?,
-        quiet: Boolean = false,
-    ) {
-        val saveKey = dubSaveKey()
-        // Translate the whole subtitle in the background right away (several lines at once), so the
-        // voices never wait for a translation. Does nothing again when the scan already started it.
-        if (!live && cues.isNotEmpty()) dubEngine.pretranslate(cues, lang)
-        dubEngine.start(
-            cues, lang, mode, duck, multi,
-            live = live, scan = scan,
-            saveKey = if (live) null else saveKey,
-        )
-        if (dubEngine.active && live) {
-            player?.removeListener(dubCueListener)
-            player?.addListener(dubCueListener)
-        }
-        if (dubEngine.active) {
-            // Remember what runs: another server (after a failure) keeps the same dub going, and
-            // opening this video again later brings it back without dubbing again.
-            dubRun = DubRun(cues, lang, mode, duck, multi, live, scan)
-            dubStoppedForKey = null
-            val rawForResume = dubRawText
-            if (!live && rawForResume != null) {
-                runCatching {
-                    com.hikari.app.dub.DubStore.saveResume(
-                        applicationContext, saveKey, lang, mode, duck, multi, rawForResume,
-                    )
-                }
-            }
-            if (!quiet) {
-                android.widget.Toast.makeText(
-                    this, I18n.t("Dubbing started"), android.widget.Toast.LENGTH_SHORT,
-                ).show()
-            }
-        }
-    }
-
-    /** The voice scan that runs before a dub starts (null when none is running). */
-    private var dubScanJob: Job? = null
-
-    /** What the running dub was started with. Kept so that a rebuilt player (a server failed and
-     *  another one was picked) carries the dub on by itself. Null = no dub wanted right now. */
-    private class DubRun(
-        val cues: List<com.hikari.app.dub.DubCue>,
-        val lang: String,
-        val mode: com.hikari.app.dub.VoiceMode,
-        val duck: Float,
-        val multi: Boolean,
-        val live: Boolean,
-        val scan: com.hikari.app.dub.VoiceScanResult?,
-    )
-    private var dubRun: DubRun? = null
-
-    /** Subtitle text of the dub that is being started; saved so the dub can resume by itself. */
-    private var dubRawText: String? = null
-
-    /** The video whose dub the person stopped on purpose: it must not come back by itself. */
-    private var dubStoppedForKey: String? = null
-    private var dubResumeJob: Job? = null
-
-    /** Key the saved dub of this video is filed under (the same video always gives the same key). */
-    private fun dubSaveKey(): String = historyKey.ifBlank { "title:$playingTitle" }
-
-    /** AI Dub (the other dub system) is switched on right now. */
-    private fun aiDubIsOn(): Boolean = ::aiDub.isInitialized && aiDub.enabled
-
-    /**
-     * Called every time a new player has been built (first play, another server after a failure,
-     * a restart of the picture pipeline). A dub that was running carries on with the new player;
-     * a video that was dubbed before (and not stopped on purpose) gets its dub back.
-     */
-    private fun dubAfterPlayerRebuilt() {
-        val run = dubRun
-        if (run != null) {
-            val eng = dubEngine
-            if (eng.active) {
-                eng.onPlayerReplaced()
-            } else {
-                beginDub(run.cues, run.lang, run.mode, run.duck, run.multi, run.live, run.scan, quiet = true)
-            }
-            if (run.live && dubEngine.active) {
-                player?.removeListener(dubCueListener)
-                player?.addListener(dubCueListener)
-            }
-            return
-        }
-        resumeSavedDubIfAny()
-    }
-
-    /** Opening a video that was dubbed before: its saved dub starts again, nothing is made twice. */
-    private fun resumeSavedDubIfAny() {
-        dubResumeJob?.cancel()
-        dubResumeJob = null
-        val key = dubSaveKey()
-        if (dubStoppedForKey == key || dubEngineRunning() || aiDubIsOn()) return
-        if (dubScanJob?.isActive == true) return
-        val info = runCatching {
-            com.hikari.app.dub.DubStore.loadResume(applicationContext, key)
-        }.getOrNull() ?: return
-        dubResumeJob = lifecycleScope.launch {
-            // wait until the video has been handed to the player (the voice scan needs its address)
-            var waited = 0
-            while (waited < 20 && player?.currentMediaItem == null) {
-                delay(500L)
-                waited++
-            }
-            if (isFinishing || isDestroyed) return@launch
-            if (dubRun != null || dubEngineRunning() || aiDubIsOn() || dubStoppedForKey == key) return@launch
-            if (dubScanJob?.isActive == true) return@launch
-            val cues = runCatching {
-                com.hikari.app.dub.SubtitleCues.parse(info.raw, info.multi)
-            }.getOrNull().orEmpty()
-            if (cues.isEmpty()) return@launch
-            if (!com.hikari.app.dub.DubStore.hasSaved(applicationContext, key, cues)) return@launch
-            dubRawText = info.raw
-            if (info.multi && cues.size >= 3 && com.hikari.app.dub.DubPrefs.scan(this@PlayerActivity)) {
-                startDubWithScan(cues, info.lang, info.mode, info.duck, info.multi, quiet = true)
-            } else {
-                beginDub(cues, info.lang, info.mode, info.duck, info.multi, false, null, quiet = true)
-            }
-        }
-    }
-
-    private val dubScanClient: com.hikari.app.dub.VoiceScanClient by lazy {
-        com.hikari.app.dub.VoiceScanClient(applicationContext)
-    }
-
-    /**
-     * Listens to the ORIGINAL sound of the video first (about 2 minutes for an
-     * episode, in a helper process, while the video keeps playing) to find
-     * out who speaks every line and whether that is a man or a woman, then
-     * starts the dub with those real voices. Any problem (a link that cannot
-     * be read, no internet, the helper stopping) just starts the dub the old
-     * way, so dubbing never fails because of the scan.
-     */
-    private fun startDubWithScan(
-        cues: List<com.hikari.app.dub.DubCue>,
-        lang: String,
-        mode: com.hikari.app.dub.VoiceMode,
-        duck: Float,
-        multi: Boolean,
-        quiet: Boolean = false,
-    ) {
-        // The voices of this video were found at an earlier time: nothing to listen to again.
-        val savedScan = runCatching {
-            com.hikari.app.dub.DubStore.loadScan(applicationContext, dubSaveKey(), cues, subtitleOffsetMs)
-        }.getOrNull()
-        if (savedScan != null) {
-            beginDub(cues, lang, mode, duck, multi, false, savedScan, quiet)
-            return
-        }
-        val url = player?.currentMediaItem?.localConfiguration?.uri?.toString()
-        val src = sources.getOrNull(currentIndex)
-        if (url.isNullOrBlank() || src == null) {
-            beginDub(cues, lang, mode, duck, multi, false, null, quiet)
-            return
-        }
-        val clean = sanitizeHeaders(src.headers)
-        val withRef = if (src.providerId.startsWith("cs3|")) clean else withKnownHotlinkReferer(url, clean)
-        val headers = if (!src.providerId.startsWith("cs3|") && isLoopbackHost(url)) {
-            loopbackQueryHeaders(url) + withRef
-        } else {
-            withRef
-        }
-        val offset = subtitleOffsetMs
-        val scanKey = dubSaveKey()
-        showDubToast(
-            I18n.t("Dub: listening to the original voices to tell men from women. The dub starts right after it.")
-        )
-        // The translation does not need the scan: do it now, while the scan listens.
-        dubEngine.pretranslate(cues, lang)
-        dubScanJob = lifecycleScope.launch {
-            val scan = try {
-                dubScanClient.scan(
-                    cues = cues,
-                    offsetMs = offset,
-                    url = url,
-                    headers = headers,
-                    hls = src.isM3u8,
-                    onStatus = { msg -> showDubToast(msg) },
-                )
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                null
-            }
-            if (isFinishing || isDestroyed) return@launch
-            if (scan != null) {
-                runCatching {
-                    com.hikari.app.dub.DubStore.saveScan(applicationContext, scanKey, cues, offset, scan)
-                }
-            }
-            beginDub(cues, lang, mode, duck, multi, false, scan, quiet)
-        }
-    }
-
-    // ── Make a subtitle from the voice of the video ───────────────────────
-    // Used when a video has no subtitle at all: the voice is listened to (in the
-    // helper process, see com.hikari.app.dub.VoiceTranscriber), written down as
-    // SRT and then added to the subtitle list like a file the person brought.
-    // Dub audio can read it straight away.
-    private val subtitleGenClient: com.hikari.app.dub.SubtitleGenClient by lazy {
-        com.hikari.app.dub.SubtitleGenClient(applicationContext)
-    }
-
-    /** The subtitle writing that is running (null when none is). */
-    private var subtitleGenJob: Job? = null
-
-    /** Asks for quality + language (and downloads the speech model once), then listens to the video. */
-    private fun generateSubtitleFromVoice() {
-        if (subtitleGenJob?.isActive == true) {
-            showDubToast(I18n.t("A subtitle is already being written. Open the Subtitles list to stop it."))
-            return
-        }
-        val url = player?.currentMediaItem?.localConfiguration?.uri?.toString()
-        val src = sources.getOrNull(currentIndex)
-        if (url.isNullOrBlank() || src == null) {
-            showDubToast(I18n.t("The video is not ready yet. Start it first, then try again."))
-            return
-        }
-        com.hikari.app.dub.SubtitleGenUi.show(this) { size, lang ->
-            startSubtitleGen(url, src, size, lang)
-        }
-    }
-
-    private fun stopSubtitleGen() {
-        subtitleGenJob?.cancel()
-        subtitleGenJob = null
-        showDubToast(I18n.t("Writing the subtitle was stopped."))
-    }
-
-    private fun startSubtitleGen(
-        url: String,
-        src: PlayerSource,
-        size: com.hikari.app.dub.WhisperSize,
-        lang: String,
-    ) {
-        val clean = sanitizeHeaders(src.headers)
-        val withRef = if (src.providerId.startsWith("cs3|")) clean else withKnownHotlinkReferer(url, clean)
-        val headers = if (!src.providerId.startsWith("cs3|") && isLoopbackHost(url)) {
-            loopbackQueryHeaders(url) + withRef
-        } else {
-            withRef
-        }
-        val durationMs = player?.duration?.takeIf { it > 0L } ?: 0L
-        showDubToast(
-            I18n.t("Subtitle: listening to the voice. This takes several minutes; the video keeps playing.")
-        )
-        subtitleGenJob = lifecycleScope.launch {
-            val made = try {
-                subtitleGenClient.generate(
-                    url = url,
-                    headers = headers,
-                    hls = src.isM3u8,
-                    durationMs = durationMs,
-                    language = lang,
-                    size = size,
-                    onStatus = { msg -> showDubToast(msg) },
-                )
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                null
-            }
-            if (isFinishing || isDestroyed) return@launch
-            if (made == null) return@launch
-            val name = if (made.lang.isNotBlank()) "Voice subtitle (" + made.lang + ")" else "Voice subtitle"
-            addGeneratedSubtitle(made.srt, name, made.lang, made.partial)
-        }
-    }
-
     /** The system file picker for "Add external subtitle". */
     private var externalSubLauncher: ActivityResultLauncher<Array<String>>? = null
 
@@ -2535,21 +2069,6 @@ class PlayerActivity : ComponentActivity() {
         hideSystemUi()
 
         playerView = findViewById(R.id.player_view)
-        // AI Dub owner: needs a real Context, so it is built here in
-        // onCreate — a field initializer would crash in <init> (no Context
-        // until the Activity is attached).
-        aiDub = AiDubManager(applicationContext).also { m ->
-            m.onSpeakingChanged = { speaking ->
-                val p = player
-                if (speaking) {
-                    aiDubSavedVolume = p?.volume ?: 1f
-                    runCatching { p?.volume = 0.12f }
-                } else {
-                    runCatching { if (p != null) p.volume = aiDubSavedVolume }
-                }
-            }
-            runCatching { m.setTitle(playingTitle, null) }
-        }
         // The progress bar is a real focus target on TV. Once it owns focus,
         // Left/Right scrubs the video instead of jumping between the buttons.
         // This complements the normal hidden-controller D-pad seek path.
@@ -12210,17 +11729,6 @@ class PlayerActivity : ComponentActivity() {
                 marker = RowMarker.ICON,
             )
         )
-        // The answer to "this video has no subtitle and nothing online fits":
-        // listen to the voice and write one.
-        val genSubRow = options.size
-        options.add(
-            GlassOption(
-                if (subtitleGenJob?.isActive == true) I18n.t("Stop writing subtitle") else I18n.t("Make subtitle from voice"),
-                I18n.t("Listen to the video's sound and write the subtitle"),
-                iconRes = R.drawable.ic_subtitles,
-                marker = RowMarker.ICON,
-            )
-        )
         // Offered only when there is something to remove, so the sheet never
         // carries a dead row.
         val removeSubRow = if (userSubs.isNotEmpty()) options.size else -1
@@ -12300,9 +11808,6 @@ class PlayerActivity : ComponentActivity() {
                         // The sheet closes first so the picker is not stacked
                         // behind it (see the dismiss below).
                         externalSubLauncher?.launch(arrayOf("*/*"))
-                    }
-                    genSubRow -> {
-                        if (subtitleGenJob?.isActive == true) stopSubtitleGen() else generateSubtitleFromVoice()
                     }
                     removeSubRow -> removeUserSubs()
                     else -> {
@@ -14230,30 +13735,6 @@ class PlayerActivity : ComponentActivity() {
         // The dual-server audio switch lives here, as its own last row: with
         // it on, tapping an audio server below asks Audio-only vs Audio+video
         // (see [showDualAudioChoice]) instead of switching servers outright.
-        // AI Dub: speaks the subtitles (or burned-in text) in the dub
-        // language with a device or Piper voice, ducking server audio.
-        val aiDubIndex = options.size
-        options.add(
-            GlassOption(
-                label = I18n.t("AI Dub"),
-                sub = aiDubStatus(),
-                badge = if (aiDub.enabled) I18n.t("On") else I18n.t("Off"),
-                selected = aiDub.enabled,
-            )
-        )
-        // Dub audio: translate the subtitle and speak it with Google / phone / neural
-        // voices (downloadable voice files), a different voice per character, voice scan
-        // and "make subtitle from voice". Separate from AI Dub above: starting one stops
-        // the other.
-        val dubAudioIndex = options.size
-        options.add(
-            GlassOption(
-                label = I18n.t("Dub audio"),
-                sub = dubAudioStatus(),
-                badge = if (dubEngineRunning()) I18n.t("On") else I18n.t("Off"),
-                selected = dubEngineRunning(),
-            )
-        )
         val dualToggleIndex = options.size
         options.add(
             GlassOption(
@@ -14279,14 +13760,6 @@ class PlayerActivity : ComponentActivity() {
             variantMap[which]?.let {
                 userPickedAudio = true
                 if (dualAudioOn) showDualAudioChoice(it) else switchAudioVariant(it)
-                return@showGlassMenu
-            }
-            if (which == aiDubIndex) {
-                showAiDubSheet()
-                return@showGlassMenu
-            }
-            if (which == dubAudioIndex) {
-                showDubDialog()
                 return@showGlassMenu
             }
             if (which == 0) {
@@ -14340,232 +13813,6 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    /** AI Dub sheet: two engine pills (System = instant device voices, Piper
-     *  = natural offline voice, 64-bit phones only), one row per dub
-     *  language with its System / Piper readiness, the hardcoded-subtitle
-     *  toggle, voice storage, and Stop. */
-    private fun showAiDubSheet() {
-        aiDub.load()
-        val langs = AiDubLangs.all
-        val opts = mutableListOf<GlassOption>()
-        opts.add(
-            GlassOption(
-                label = I18n.t("Engine: System TTS"),
-                sub = aiDub.systemSummary(),
-                badge = if (aiDub.engine == AiDubManager.ENGINE_SYSTEM && aiDub.enabled) I18n.t("On") else null,
-                selected = aiDub.engine == AiDubManager.ENGINE_SYSTEM && aiDub.enabled,
-            )
-        )
-        opts.add(
-            GlassOption(
-                label = I18n.t("Engine: Piper (natural)"),
-                sub = aiDub.piperSummary(),
-                badge = if (aiDub.engine == AiDubManager.ENGINE_PIPER && aiDub.enabled) I18n.t("On")
-                else if (!aiDub.piperOk) I18n.t("64-bit only") else null,
-                selected = aiDub.engine == AiDubManager.ENGINE_PIPER && aiDub.enabled,
-            )
-        )
-        for (L in langs) {
-            opts.add(
-                GlassOption(
-                    label = L.label,
-                    sub = aiDubLangSub(L),
-                    selected = L.code == aiDub.lang && aiDub.enabled,
-                )
-            )
-        }
-        val hardIdx = opts.size
-        opts.add(
-            GlassOption(
-                label = I18n.t("Translate hardcoded subs"),
-                sub = if (aiDub.hardsub) I18n.t("On \u2014 reads text burned into the video")
-                else I18n.t("Off \u2014 for videos with no subtitle track"),
-                badge = if (aiDub.hardsub) I18n.t("On") else I18n.t("Off"),
-                selected = aiDub.hardsub,
-            )
-        )
-        val clearIdx: Int
-        val mb = aiDub.piperMB()
-        if (mb > 0) {
-            clearIdx = opts.size
-            opts.add(
-                GlassOption(
-                    label = I18n.t("Delete Piper voices"),
-                    sub = I18n.t("%d MB on this phone").replace("%d", mb.toString()),
-                )
-            )
-        } else clearIdx = -1
-        val moreIdx = opts.size
-        opts.add(
-            GlassOption(
-                label = I18n.t("More voices & engines"),
-                sub = I18n.t("Dub audio: Google, phone and neural voices \u2014 download voice files"),
-            )
-        )
-        val stopIdx = opts.size
-        opts.add(
-            GlassOption(
-                label = I18n.t("Stop AI Dub"),
-                sub = I18n.t("Back to the server audio"),
-            )
-        )
-        aiDubSheet = showGlassMenu(
-            I18n.t("AI Dub"),
-            opts,
-            hint = I18n.t("Speaks the subtitles in your language. Server audio ducks underneath."),
-            iconRes = R.drawable.ic_audio,
-        ) { which ->
-            aiDubSheet = null
-            when {
-                which == 0 -> {
-                    stopDubAudio()
-                    aiDub.engine = AiDubManager.ENGINE_SYSTEM
-                    aiDub.enabled = true
-                    aiDub.save()
-                    toastAiDub()
-                }
-                which == 1 -> {
-                    if (!aiDub.piperOk) {
-                        Toast.makeText(this, I18n.t("Piper needs a 64-bit phone"), Toast.LENGTH_SHORT).show()
-                        return@showGlassMenu
-                    }
-                    stopDubAudio()
-                    aiDub.engine = AiDubManager.ENGINE_PIPER
-                    aiDub.enabled = true
-                    aiDub.save()
-                    Toast.makeText(this, aiDub.piperHint(), Toast.LENGTH_SHORT).show()
-                    aiDub.ensurePiperForCurrent { ok ->
-                        Toast.makeText(
-                            this,
-                            if (ok) aiDub.piperHint() else I18n.t("Piper voice download failed \u2014 check connection"),
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                        if (aiDubSheet?.isShowing == true) {
-                            aiDubSheet?.dismiss()
-                            showAiDubSheet()
-                        }
-                    }
-                    toastAiDub()
-                }
-                which in 2 until hardIdx -> {
-                    val L = langs[which - 2]
-                    stopDubAudio()
-                    aiDub.lang = L.code
-                    aiDub.enabled = true
-                    aiDub.save()
-                    if (aiDub.engine == AiDubManager.ENGINE_PIPER &&
-                        L.piperTarball != null && !aiDub.piperVoiceReady(L)
-                    ) {
-                        Toast.makeText(
-                            this,
-                            I18n.t("Downloading Piper voice (~20 MB)\u2026"),
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                        aiDub.downloadPiper(L) { ok ->
-                            Toast.makeText(
-                                this,
-                                if (ok) I18n.t("Piper voice ready") else I18n.t("Download failed \u2014 check connection"),
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                            if (aiDubSheet?.isShowing == true) {
-                                aiDubSheet?.dismiss()
-                                showAiDubSheet()
-                            }
-                        }
-                    } else if (aiDub.engine == AiDubManager.ENGINE_SYSTEM) {
-                        val known = aiDub.systemVoiceKnown(L)
-                        if (known == false) {
-                            Toast.makeText(
-                                this,
-                                I18n.t("No system voice for this language \u2014 install one in the system TTS settings"),
-                                Toast.LENGTH_LONG,
-                            ).show()
-                        }
-                    }
-                    toastAiDub()
-                }
-                which == hardIdx -> {
-                    aiDub.hardsub = !aiDub.hardsub
-                    aiDub.save()
-                    ensureHardSub()
-                    toastAiDub()
-                }
-                mb > 0 && which == clearIdx -> {
-                    aiDub.clearPiper()
-                    toastAiDub()
-                }
-                which == moreIdx -> showDubDialog()
-                which == stopIdx -> {
-                    aiDub.enabled = false
-                    aiDub.save()
-                    aiDub.stopSpeech(clearInput = true)
-                    toastAiDub()
-                }
-            }
-        }
-    }
-
-    /** Sub-line of the "Dub audio" row in the Audio panel. */
-    private fun dubAudioStatus(): String {
-        if (!dubEngineRunning()) {
-            return I18n.t("Off \u2014 Google, phone or neural voices (Hindi, English and more)")
-        }
-        val code = dubEngineLazy.value.activeLang
-        val lang = com.hikari.app.data.Translator.LANGUAGES.firstOrNull { it.first == code }?.second ?: code
-        val voice = when (com.hikari.app.dub.DubPrefs.mode(this)) {
-            com.hikari.app.dub.VoiceMode.AUTO -> I18n.t("Automatic")
-            com.hikari.app.dub.VoiceMode.GOOGLE -> I18n.t("Google voice")
-            com.hikari.app.dub.VoiceMode.LOCAL -> I18n.t("Phone voice")
-            com.hikari.app.dub.VoiceMode.NEURAL -> I18n.t("Neural voice")
-        }
-        return voice + " \u00b7 " + lang
-    }
-
-    private fun aiDubStatus(): String {
-        aiDub.load()
-        if (!aiDub.enabled) return I18n.t("Off \u2014 speak subtitles in your language")
-        val eng = if (aiDub.engine == AiDubManager.ENGINE_PIPER) "Piper" else "System"
-        return eng + " \u00b7 " + AiDubLangs.byCode(aiDub.lang).label
-    }
-
-    private fun aiDubLangSub(L: com.hikari.app.dub.AiDubLang): String {
-        val parts = ArrayList<String>()
-        when (aiDub.systemVoiceKnown(L)) {
-            true -> parts.add(I18n.t("System ready"))
-            false -> parts.add(I18n.t("No system voice"))
-            null -> parts.add(I18n.t("System\u2026"))
-        }
-        val t = L.piperTarball
-        if (!aiDub.piperOk) parts.add(I18n.t("Piper needs 64-bit"))
-        else if (t == null) parts.add(I18n.t("No Piper voice"))
-        else if (aiDub.piperVoiceReady(L)) parts.add(I18n.t("Piper ready"))
-        else parts.add(I18n.t("Piper ~20 MB"))
-        return parts.joinToString(" \u00b7 ")
-    }
-
-    private fun toastAiDub() {
-        aiDub.load()
-        val msg = if (!aiDub.enabled) I18n.t("AI Dub off")
-        else {
-            val eng = if (aiDub.engine == AiDubManager.ENGINE_PIPER) "Piper" else "System"
-            "AI Dub: " + eng + " \u00b7 " + AiDubLangs.byCode(aiDub.lang).label
-        }
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-    }
-
-    private fun ensureHardSub() {
-        if (!aiDub.enabled || !aiDub.hardsub) {
-            hardSubDub?.onPlayingChanged(false)
-            return
-        }
-        var hs = hardSubDub
-        if (hs == null) {
-            val pv = playerView ?: return
-            hs = HardSubDub(this, pv, { player }, aiDub)
-            hardSubDub = hs
-        }
-        hs.onPlayingChanged(player?.isPlaying == true)
-    }
 
 
     /** Language words an extension bakes into a server name when it ships a
@@ -16587,10 +15834,6 @@ class PlayerActivity : ComponentActivity() {
         }
         player.trackSelectionParameters = trackSel.build()
         player.addListener(listener)
-        player.addListener(aiDubListener)
-        // A dub that is running (or was running when the app was left) goes on with this player.
-        dubAfterPlayerRebuilt()
-        ensureHardSub()
         playerView?.player = player
         // A dual-audio pairing survives an effects-pipeline re-arm (which
         // bypasses [playSource]): the rebuilt video player is muted again here
@@ -17623,24 +16866,6 @@ class PlayerActivity : ComponentActivity() {
                 )
             )
         }
-        soundRows.add(
-            TOption(
-                label = I18n.t("AI Dub"),
-                sub = aiDubStatus(),
-                badge = if (aiDub.enabled) I18n.t("On") else I18n.t("Off"),
-                selected = aiDub.enabled,
-                key = -3,
-            )
-        )
-        soundRows.add(
-            TOption(
-                label = I18n.t("Dub audio"),
-                sub = dubAudioStatus(),
-                badge = if (dubEngineRunning()) I18n.t("On") else I18n.t("Off"),
-                selected = dubEngineRunning(),
-                key = -4,
-            )
-        )
 
         testingSubTargets.clear()
         val tgroups = p?.currentTracks?.groups?.filter { it.type == C.TRACK_TYPE_TEXT } ?: emptyList()
@@ -17779,7 +17004,7 @@ class PlayerActivity : ComponentActivity() {
                 colorArgb = subtitleStyle.textColor,
                 bold = subtitleStyle.bold,
             ),
-            subGenActive = subtitleGenJob?.isActive == true,
+            subGenActive = false,
             hasUserSubs = userSubs.isNotEmpty(),
             autoSitesOn = autoSubtitleSites,
             subPosPct = (subtitlePosition * 100).roundToInt(),
@@ -17921,8 +17146,6 @@ class PlayerActivity : ComponentActivity() {
                         Toast.LENGTH_SHORT,
                     ).show()
                 }
-                -3 -> showAiDubSheet()
-                -4 -> showDubDialog()
                 else -> {
                     if (key in sources.indices) {
                         if (key == dualAudioIndex || key == currentIndex) stopDualAudio()
@@ -18009,7 +17232,6 @@ class PlayerActivity : ComponentActivity() {
             pokeTesting()
         },
         genSub = {
-            if (subtitleGenJob?.isActive == true) stopSubtitleGen() else generateSubtitleFromVoice()
             pokeTesting()
         },
         removeSubs = {
@@ -22223,7 +21445,6 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onPause() {
         if (isFinishing) silencePlaybackForExit()
-        if (::aiDub.isInitialized) aiDub.onActivityPause()
         super.onPause()
         holdSpeedTimer?.let { speedHandler.removeCallbacks(it) }
         holdSpeedTimer = null
@@ -22260,11 +21481,6 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onDestroy() {
         unregisterPipReceiver()
-        // Dub audio: free the engine only if it was ever created (it is lazy).
-        if (dubEngineLazy.isInitialized()) runCatching { dubEngineLazy.value.release() }
-        dubResumeJob?.cancel()
-        dubScanJob?.cancel()
-        subtitleGenJob?.cancel()
         stopBannerAnimators()
         recordProgress()
         flushWatchSeconds()
@@ -22298,9 +21514,6 @@ class PlayerActivity : ComponentActivity() {
         hudHideTask = null
         SlowNetTip.onPlaybackEnd()
         stopDualAudio()
-        if (::aiDub.isInitialized) aiDub.release()
-        hardSubDub?.release()
-        hardSubDub = null
         torrentJob?.cancel()
         torrentJob = null
         sourcesWatchers.clear()
@@ -22323,8 +21536,6 @@ class PlayerActivity : ComponentActivity() {
         serverChooserDialog = null
         subsDialog?.let { runCatching { it.dismiss() } }
         subsDialog = null
-        aiDubSheet?.let { runCatching { it.dismiss() } }
-        aiDubSheet = null
         torrentDialog?.let { runCatching { it.dismiss() } }
         torrentDialog = null
         probeDialog?.let { runCatching { it.dismiss() } }
@@ -22333,8 +21544,6 @@ class PlayerActivity : ComponentActivity() {
         playerView?.player = null
         player?.let { p ->
             p.removeListener(listener)
-            p.removeListener(aiDubListener)
-            p.removeListener(dubCueListener)
             p.removeAnalyticsListener(dropWatcher)
             p.release()
         }
