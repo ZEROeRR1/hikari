@@ -197,7 +197,7 @@ class PlayerActivity : ComponentActivity() {
         val infoHash: String? = null,
         val fileIdx: Int? = null,
         val trackers: List<String> = emptyList(),
-        /** True once the source is a TorrServer URL (raw file streaming). */
+        /** True once the source is a local TorrentStreamServer URL (raw file streaming). */
         val torrentStream: Boolean = false,
         /** DRM protection info (ClearKey/Widevine) — null for ordinary streams. */
         val drm: DrmSpec? = null,
@@ -1025,10 +1025,6 @@ class PlayerActivity : ComponentActivity() {
         // record it only when the user switched EPISODE, which is why a title
         // that was simply played showed no badge on its poster.
         rememberTitleQuality()
-        // A torrent row warms its engine + peers while the user is still
-        // choosing (see [maybePrefetchTorrent]): by the tap it is instant.
-        // Guarded and session-keyed inside; safe from any thread.
-        maybePrefetchTorrent()
         // A server that lands late may be the one that carries the default audio. Posted to the
         // main looper (this runs on background threads too), and a no-op once it has been used.
         if (defaultAudio.isNotBlank()) {
@@ -1786,15 +1782,6 @@ class PlayerActivity : ComponentActivity() {
      *  one (see [playSource]), so a late answer can never pop its dialog over
      *  — or hijack playback back to — a server the user already left. */
     private var torrentJob: Job? = null
-    /** Warmed torrent URLs by server index (see [maybePrefetchTorrent]): the
-     *  engine boot + peer discovery for every torrent row runs while the
-     *  user is still choosing, so the tap converts instantly. Keyed by
-     *  session (see [torrentPrefetchKey]) — a new video resets it. Indices
-     *  stay valid because the list only ever appends. */
-    private val torrentPrefetched =
-        java.util.concurrent.ConcurrentHashMap<Int, com.lagradost.cloudstream3.utils.ExtractorLink>()
-    @Volatile private var torrentPrefetchRunning = false
-    @Volatile private var torrentPrefetchKey: String? = null
 
     /** Drops the "starting torrent engine" box wherever it is: called on
      *  every new playback attempt and on the first rendered frame, so it can
@@ -14612,9 +14599,12 @@ class PlayerActivity : ComponentActivity() {
         // header set we haven't found yet, would then be "the last working
         // server" and get restored on the next play. Only a source that
         // actually rendered (see onRenderedFirstFrame) is remembered.
-        if (src.isTorrent && (src.infoHash != null || src.url.startsWith("magnet:", ignoreCase = true))) {
+        if (src.isTorrent && (src.infoHash != null || src.url.startsWith("magnet:", ignoreCase = true) || src.url.substringBefore('?').lowercase().endsWith(".torrent"))) {
             playTorrent(index)
             return
+        }
+        if (!src.torrentStream) {
+            com.hikari.app.download.TorrentStreamServer.stopActive(applicationContext)
         }
         // Yomi parity for Aniyomi extensions: their videos resolve ON TAP
         // (resolveVideo runs once on the chosen video), so the search lists
@@ -14635,65 +14625,11 @@ class PlayerActivity : ComponentActivity() {
         lastSavedVariant = headerVariant
     }
 
-    /** Warms EVERY torrent row's engine + peer discovery in parallel in the
-     *  background while the user is still choosing a server: TorrServer boots
-     *  once (go binary + local HTTP + tracker announces), each `add` starts
-     *  finding peers and preloading, and the tap then skips straight to play.
-     *  One torrent per session-keyed map entry, fire-and-forget — the server
-     *  keeps them even if the user picks another row (replay is then instant
-     *  too). Called from [notifySourcesChanged], so every list path is
-     *  covered; the guards make repeat calls free. */
-    private fun maybePrefetchTorrent() {
-        val key = (liveSessionId ?: "") + "|" + historyKey
-        if (torrentPrefetchKey != key) {
-            torrentPrefetchKey = key
-            torrentPrefetched.clear()
-            torrentPrefetchRunning = false
-        }
-        if (torrentPrefetchRunning) return
-        val snaps = sources.indices.mapNotNull { i ->
-            val s = sources[i]
-            if (s.isTorrent && (s.infoHash != null || s.url.startsWith("magnet:", ignoreCase = true)) &&
-                !torrentPrefetched.containsKey(i)
-            ) i to s else null
-        }
-        if (snaps.isEmpty()) return
-        torrentPrefetchRunning = true
-        val myKey = key
-        lifecycleScope.launch(Dispatchers.IO) {
-            coroutineScope {
-                snaps.map { (idx, snap) ->
-                    async {
-                        val playable = runCatching { transformTorrent(snap) }.getOrNull()
-                        if (playable != null && torrentPrefetchKey == myKey) {
-                            torrentPrefetched[idx] = playable
-                            com.hikari.app.data.Logs.log("Player", "torrent prefetch ready — tap plays instantly")
-                        }
-                    }
-                }.awaitAll()
-            }
-            if (torrentPrefetchKey == myKey) torrentPrefetchRunning = false
-        }
-    }
-
-    /** Plays an already-resolved torrent URL (prefetch hit or fresh resolve):
-     *  converts the row to the TorrServer stream URL and hands it to ExoPlayer
-     *  to sniff (never forced m3u8 — see below). */
-    private fun playConvertedTorrent(
-        index: Int,
-        src: PlayerSource,
-        playable: com.lagradost.cloudstream3.utils.ExtractorLink,
-    ) {
-        // TorrServer's /stream/<file>?…&play endpoint serves the torrent
-        // file as RAW BYTES (progressive download with Range support) —
-        // NOT an HLS manifest. Forcing isM3u8 made ExoPlayer parse the
-        // video bytes as a playlist ("Input does not start with the
-        // #EXTM3U header"). Leave the mime unset and let ExoPlayer sniff
-        // the container, exactly like CloudStream/Aniyomi do.
+    /** Plays a resolved local HTTP stream URL produced by [TorrentStreamServer]. */
+    private fun playConvertedTorrent(index: Int, src: PlayerSource, streamUrl: String) {
         val converted = src.copy(
-            url = playable.url,
-            headers = playable.referer?.takeIf { it.isNotBlank() }
-                ?.let { mapOf("Referer" to it) } ?: emptyMap(),
+            url = streamUrl,
+            headers = emptyMap(),
             isM3u8 = false,
             isTorrent = false,
             infoHash = src.infoHash?.takeIf { it.isNotBlank() } ?: extractInfoHash(src.url),
@@ -14712,12 +14648,9 @@ class PlayerActivity : ComponentActivity() {
     }
 
     /**
-     * Torrent source: builds a magnet link from the infoHash and hands it to the
-     * CloudStream runtime's Torrent engine (TorrServer, bundled in the APK).
-     * The engine boots once, fetches the torrent, and returns a local HLS URL
-     * that ExoPlayer then plays like any other stream.
+     * Streams a torrent source directly through Hikari's native libtorrent4j +
+     * NanoHTTPD streamer ([TorrentStreamServer]) — no bundled TorrServer needed.
      */
-    @Suppress("DEPRECATION")
     private fun playTorrent(index: Int) {
         val src = sources[index]
         errorPanel?.visibility = View.GONE
@@ -14725,72 +14658,45 @@ class PlayerActivity : ComponentActivity() {
         torrentJob?.cancel()
         torrentJob = null
         dismissTorrentDialog()
-        // Warmed while the user was choosing (see [maybePrefetchTorrent]):
-        // skip the whole engine-boot + peer-discovery wait. The identity
-        // check keeps a stale hit from ever converting the wrong row.
-        torrentPrefetched[index]?.let { playable ->
-            if (sources.getOrNull(index)?.url == src.url) {
-                playConvertedTorrent(index, src, playable)
-                return
-            }
-            torrentPrefetched.remove(index)
-        }
-        // A sibling torrent warmed first (parallel prefetch above): play the
-        // ready one instead of cold-starting this row — first-ready wins, so
-        // a torrent-only extension starts on whichever server found peers
-        // fastest rather than waiting out this row's discovery.
-        torrentPrefetched.entries.firstOrNull { (idx, _) ->
-            idx != index && sources.getOrNull(idx)?.let { sib ->
-                sib.isTorrent && (sib.infoHash != null || sib.url.startsWith("magnet:", ignoreCase = true))
-            } == true
-        }?.let { (sibIdx, playable) ->
-            val sib = sources.getOrNull(sibIdx)
-            if (sib != null) {
-                com.hikari.app.data.Logs.log(
-                    "Player",
-                    "torrent row $index cold but sibling $sibIdx ready — playing first-ready",
-                )
-                playConvertedTorrent(sibIdx, sib, playable)
-                return
-            }
-        }
 
         var self: Job? = null
         self = lifecycleScope.launch {
-            // Shown only if the resolve is still running after a beat: a warm
-            // engine answers fast and the user never sees a dialog at all, while
-            // a cold start still explains the wait. Cancellable — backing out
-            // abandons the resolve with it instead of parking the player.
             val slowJob = launch {
                 delay(1200)
                 if (isActive && torrentDialog == null && currentIndex == index && torrentJob === self) {
                     torrentDialog = showGlassProgress(
                         "Torrent stream",
-                        "Starting torrent engine…\nFirst play can take a few seconds.",
+                        "Connecting to peers…\nFirst play can take a few seconds.",
                         cancelable = true,
                     )
                 }
             }
+            val link = torrentTransferLink(src)
             val res = try {
-                Result.success(withContext(Dispatchers.IO) { transformTorrent(src) })
+                val url = com.hikari.app.download.TorrentStreamServer.startStream(
+                    context = applicationContext,
+                    rawLink = link,
+                    headers = src.headers,
+                    fileIdx = src.fileIdx ?: -1,
+                    fileHint = src.torrentFileHint.orEmpty(),
+                    fileSizeHint = src.torrentFileSize,
+                    isCancelled = { !isActive || torrentJob !== self },
+                )
+                Result.success(url)
             } catch (t: Throwable) {
                 Result.failure(t)
             }
             slowJob.cancel()
             dismissTorrentDialog()
-            // Superseded (a newer server abandoned this resolve, see
-            // [torrentJob]): a late answer changes nothing — no dialog, no
-            // failover, and no hijack back to this server.
             if (torrentJob !== self) return@launch
             torrentJob = null
 
-            res.onSuccess { playable ->
-                // The player moved on while this resolved (see [torrentJob]):
-                // converting a stale row now would rewrite a server list the
-                // new playback may already be reading.
-                if (currentIndex != index) return@onSuccess
-                torrentPrefetched[index] = playable
-                playConvertedTorrent(index, src, playable)
+            res.onSuccess { streamUrl ->
+                if (currentIndex != index) {
+                    com.hikari.app.download.TorrentStreamServer.stopActive(applicationContext)
+                    return@onSuccess
+                }
+                playConvertedTorrent(index, src, streamUrl)
             }
             res.onFailure { e ->
                 if (currentIndex != index) return@onFailure
@@ -14806,119 +14712,6 @@ class PlayerActivity : ComponentActivity() {
             }
         }
         torrentJob = self
-    }
-
-    /** Builds a magnet and asks the CloudStream runtime's Torrent engine to
-     *  turn it into a local streamable URL. When the addon gave no file index
-     *  the engine streams file 0 — too often a .nfo/poster — so the URL is
-     *  re-aimed at the row's own file first (see [retargetTorrentFile]). */
-    private suspend fun transformTorrent(src: PlayerSource): com.lagradost.cloudstream3.utils.ExtractorLink {
-        val magnet = buildMagnet(src)
-        val link = com.lagradost.cloudstream3.utils.newExtractorLink(
-            source = "Torrent",
-            name = src.name,
-            url = magnet,
-        )
-        val (playable, status) = com.lagradost.cloudstream3.ui.player.Torrent.transformLink(link)
-        if (src.fileIdx == null) {
-            val fixed = runCatching { retargetTorrentFile(playable.url, status, src) }.getOrNull()
-            if (!fixed.isNullOrBlank() && fixed != playable.url) {
-                return com.lagradost.cloudstream3.utils.newExtractorLink(
-                    source = playable.source,
-                    name = playable.name,
-                    url = fixed,
-                ) {
-                    this.referer = playable.referer
-                    this.quality = playable.quality
-                }
-            }
-        }
-        return playable
-    }
-
-    /** Re-aims a TorrServer stream URL at the row's own file when the addon
-     *  sent no file index. The server's own file list (already fetched — the
-     *  torrent was just added) names every file with its byte size, so: an
-     *  exact filename/size hit wins, else the largest video file (never a
-     *  .nfo/.txt/image/subtitle sidecar). Returns the URL unchanged when
-     *  there is nothing to choose between. Pure string surgery on the
-     *  `index=` param — the path segment is display-only, the server keys off
-     *  link + index. */
-    private fun retargetTorrentFile(
-        playableUrl: String,
-        status: com.lagradost.cloudstream3.ui.player.Torrent.TorrentStatus,
-        src: PlayerSource,
-    ): String {
-        val stats = status.fileStats?.mapNotNull { it?.takeIf { !it.path.isNullOrBlank() } }
-            ?: return playableUrl
-        if (stats.size < 2) return playableUrl
-        var want: Int? = null
-        val hint = src.torrentFileHint?.trim().orEmpty()
-        if (hint.isNotBlank()) {
-            val pos = stats.indexOfFirst { s ->
-                val p = s.path!!.trim()
-                p.equals(hint, ignoreCase = true) ||
-                    p.endsWith("/$hint", ignoreCase = true) ||
-                    p.endsWith(hint, ignoreCase = true)
-            }
-            if (pos >= 0) want = stats[pos].id ?: pos
-            if (want == null && src.torrentFileSize > 0) {
-                val bySize = stats.indexOfFirst { (it.length ?: -1L) == src.torrentFileSize }
-                if (bySize >= 0) want = stats[bySize].id ?: bySize
-            }
-        }
-        if (want == null) {
-            val vid = setOf(
-                "mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "m2ts",
-                "wmv", "flv", "mpg", "mpeg", "3gp", "ogv", "m4s",
-            )
-            val best = stats.withIndex().filter { (_, s) ->
-                s.path!!.substringAfterLast('.', "").lowercase() in vid
-            }.maxByOrNull { (_, s) -> s.length ?: 0L }
-            if (best != null) want = best.value.id ?: best.index
-        }
-        if (want == null || want == 0) return playableUrl
-        val idxRe = RE_INDEX_PARAM
-        val out = if (idxRe.containsMatchIn(playableUrl)) {
-            playableUrl.replace(idxRe) { m -> "${m.value[0]}index=$want" }
-        } else {
-            playableUrl + (if (playableUrl.contains("?")) "&" else "?") + "index=$want"
-        }
-        val who = stats.firstOrNull { (it.id ?: stats.indexOf(it)) == want }
-            ?.path?.substringAfterLast('/') ?: "file $want"
-        com.hikari.app.data.Logs.log(
-            "Player",
-            "torrent file auto-pick: index $want ($who) — addon gave no fileIdx",
-        )
-        return out
-    }
-
-    private fun buildMagnet(src: PlayerSource): String {
-        // CS3 plugins sometimes hand us a ready magnet link — use it as-is,
-        // only making sure the file index is present.
-        if (src.url.startsWith("magnet:", true)) {
-            return if (src.fileIdx != null && !src.url.contains("index=")) {
-                src.url + (if (src.url.contains("?")) "&" else "?") + "index=" + src.fileIdx
-            } else src.url
-        }
-        if (src.infoHash.isNullOrBlank() && src.url.startsWith("http", ignoreCase = true)) {
-            return src.url
-        }
-        val hash = src.infoHash ?: return ""
-        val sb = StringBuilder("magnet:?xt=urn:btih:$hash")
-        if (src.name.isNotBlank()) {
-            sb.append("&dn=").append(java.net.URLEncoder.encode(src.name, "UTF-8"))
-        }
-        val trackers = (src.trackers + TORRENT_TRACKERS).distinct()
-        for (t in trackers) {
-            val clean = t.removePrefix("tracker:")
-            if (clean.startsWith("http://") || clean.startsWith("https://") || clean.startsWith("udp://")) {
-                sb.append("&tr=").append(java.net.URLEncoder.encode(clean, "UTF-8"))
-            }
-        }
-        // TorrServer picks the video file inside the torrent by this index.
-        src.fileIdx?.let { sb.append("&index=").append(it) }
-        return sb.toString()
     }
 
     private fun rootMessage(e: Throwable): String {
@@ -20591,9 +20384,8 @@ class PlayerActivity : ComponentActivity() {
         return null
     }
 
-    /** Builds a clean magnet or .torrent link suitable for 3rd-party managers
-     *  (1DM+, Flud, LibreTorrent, etc.) and clipboard copy. Works both before
-     *  and after TorrServer converts the row to a local stream URL. */
+    /** Builds a clean magnet or .torrent link suitable for Hikari's native
+     *  torrent engine, 3rd-party managers, and clipboard copy. */
     private fun torrentTransferLink(src: PlayerSource): String {
         if (src.url.startsWith("magnet:", ignoreCase = true)) {
             return src.url
@@ -20617,7 +20409,7 @@ class PlayerActivity : ComponentActivity() {
         if (dn.isNotBlank()) {
             sb.append("&dn=").append(java.net.URLEncoder.encode(dn, "UTF-8"))
         }
-        val trackers = (src.trackers + TORRENT_TRACKERS).distinct()
+        val trackers = (src.trackers + com.hikari.app.download.TorrentDownloadEngine.activeTrackers(applicationContext)).distinct()
         for (t in trackers) {
             val clean = t.removePrefix("tracker:")
             if (clean.startsWith("http://") || clean.startsWith("https://") || clean.startsWith("udp://")) {
@@ -20627,8 +20419,8 @@ class PlayerActivity : ComponentActivity() {
         return sb.toString()
     }
 
-    /** Download menu for torrent sources: supports Hikari's built-in downloader
-     *  (via local TorrServer HTTP stream) and 3rd-party torrent/download apps. */
+    /** Download menu for torrent sources: supports Hikari's built-in libtorrent4j
+     *  downloader and 3rd-party torrent/download apps. */
     private fun showTorrentDownloadDialog(index: Int, src: PlayerSource) {
         if (isFinishing || isDestroyed) return
         val label = episodeLabel()
@@ -21807,6 +21599,9 @@ class PlayerActivity : ComponentActivity() {
         stopDualAudio()
         torrentJob?.cancel()
         torrentJob = null
+        if (!isChangingConfigurations) {
+            com.hikari.app.download.TorrentStreamServer.stopActive(applicationContext)
+        }
         sourcesWatchers.clear()
         rebuildHandler.removeCallbacksAndMessages(null)
         speedHandler.removeCallbacksAndMessages(null)
@@ -21958,15 +21753,6 @@ class PlayerActivity : ComponentActivity() {
          *  this often, and hands the total to the store this often (seconds). */
         private const val STATS_TICK_SECONDS = 10L
         private const val STATS_FLUSH_SECONDS = 60L
-
-        /** Fallback public trackers for addons that don't ship their own.
-         *  Deliberately LONG: TorrServer announces to all of them in parallel,
-         *  and every extra working tracker is another swarm that can hand back
-         *  peers in the first seconds instead of the twentieth. Same working
-         *  set the CloudStream engine itself ships (see its Torrent.kt) —
-         *  magnet-supplied trackers ride the same announce, so nothing here
-         *  can crowd out an addon's own. */
-        private val TORRENT_TRACKERS = com.hikari.app.download.TorrentDownloadEngine.TRACKERS
 
         // Pre-compiled Regex patterns (avoid Pattern.compile() allocations on UI/hot paths)
         private val RE_TD_ID = Regex("[?&]id=(\\d+)")
