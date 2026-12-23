@@ -138,8 +138,8 @@ object TorrentDownloadEngine {
                 .activeLimit(20)
                 .downloadRateLimit(0)
                 .uploadRateLimit(0)
-                .enableDht(true)
                 .maxPeerlistSize(500)
+            sp.setBoolean(settings_pack.bool_types.enable_dht.swigValue(), true)
             sp.setBoolean(settings_pack.bool_types.announce_to_all_trackers.swigValue(), true)
             sp.setBoolean(settings_pack.bool_types.announce_to_all_tiers.swigValue(), true)
             sp.setBoolean(settings_pack.bool_types.enable_lsd.swigValue(), true)
@@ -426,7 +426,7 @@ object TorrentDownloadEngine {
 
         Logs.log(
             "TorrentDL",
-            "started "${torrentTitle.take(50)}" file=${targetIdx + 1}/$count " +
+            "started '${torrentTitle.take(50)}' file=${targetIdx + 1}/$count " +
                 "(${targetSize / 1048576} MB) path=$targetRelPath",
         )
 
@@ -447,7 +447,7 @@ object TorrentDownloadEngine {
                 val st = th.status()
                 val err = st.errorCode()
                 if (err != null && err.isError) {
-                    throw IOException(err.message().ifBlank { "Torrent error" })
+                    throw IOException(err.message.orEmpty().ifBlank { "Torrent error" })
                 }
 
                 val state = st.state()
@@ -498,7 +498,7 @@ object TorrentDownloadEngine {
                         (totalBytes > 0L && doneBytes >= totalBytes)
                     )
                 if (fileComplete) {
-                    Logs.log("TorrentDL", "completed "${torrentTitle.take(50)}" ($doneBytes bytes)")
+                    Logs.log("TorrentDL", "completed '${torrentTitle.take(50)}' ($doneBytes bytes)")
                     break
                 }
 
