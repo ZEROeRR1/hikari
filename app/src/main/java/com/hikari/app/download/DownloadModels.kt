@@ -22,6 +22,10 @@ data class DownloadTask(
     val url: String,
     val headers: Map<String, String> = emptyMap(),
     val isM3u8: Boolean = false,
+    val isTorrent: Boolean = false,
+    val torrentFileIdx: Int = -1,
+    val torrentFileHint: String = "",
+    val torrentFileSize: Long = 0L,
     val subtitles: List<SubtitleSource> = emptyList(),
     /** Preferred HLS quality: the exact variant height to download (0 = the
      *  highest available), plus that variant's declared bandwidth as a
@@ -37,6 +41,10 @@ data class DownloadTask(
     val doneDurationMs: Long = 0L,
     /** Smoothed transfer rate in bytes/second while RUNNING; 0 otherwise. */
     val bytesPerSec: Long = 0L,
+    /** Live torrent swarm counters and transient phase label while RUNNING. */
+    val peers: Int = 0,
+    val seeds: Int = 0,
+    val statusDetail: String? = null,
     val error: String? = null,
     /** Directory of the on-disk copy used for in-app offline playback. */
     val localPath: String? = null,
@@ -95,6 +103,10 @@ data class DownloadTask(
         put("url", url)
         put("headers", JSONObject(headers))
         put("isM3u8", isM3u8)
+        put("isTorrent", isTorrent)
+        put("torrentFileIdx", torrentFileIdx)
+        put("torrentFileHint", torrentFileHint)
+        put("torrentFileSize", torrentFileSize)
         put("preferredHeight", preferredHeight)
         put("preferredBandwidth", preferredBandwidth)
         put("preferredAudio", preferredAudio)
@@ -154,6 +166,10 @@ data class DownloadTask(
                 url = o.optString("url"),
                 headers = headers,
                 isM3u8 = o.optBoolean("isM3u8"),
+                isTorrent = o.optBoolean("isTorrent"),
+                torrentFileIdx = o.optInt("torrentFileIdx", -1),
+                torrentFileHint = o.optString("torrentFileHint"),
+                torrentFileSize = o.optLong("torrentFileSize"),
                 subtitles = subs,
                 preferredHeight = o.optInt("preferredHeight"),
                 preferredBandwidth = o.optLong("preferredBandwidth"),

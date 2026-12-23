@@ -53,6 +53,11 @@ data class DlProgress(
     val totalBytes: Long,
     val durationMs: Long,
     val doneDurationMs: Long,
+    val speedBytesPerSec: Long = -1L,
+    val peers: Int = 0,
+    val seeds: Int = 0,
+    val statusDetail: String? = null,
+    val resolvedName: String? = null,
 )
 
 data class DlResult(
@@ -114,9 +119,26 @@ object DownloadEngine {
         workDir.mkdirs()
         val ua = task.headers["User-Agent"]?.takeIf { it.isNotBlank() } ?: Http.UA
         val headers = task.headers
-        val isHls = task.isM3u8 || task.url.substringBefore('?').lowercase().contains(".m3u8")
+        val isTorrent = task.isTorrent || TorrentDownloadEngine.looksLikeTorrent(task.url)
+        val isHls = !isTorrent && (task.isM3u8 || task.url.substringBefore('?').lowercase().contains(".m3u8"))
 
-        if (isHls) {
+        if (isTorrent) {
+            val file = TorrentDownloadEngine.download(task, workDir, onProgress, isCancelled)
+            if (task.kind == DownloadKind.EXPORT) {
+                onConverting()
+                val ext = file.extension.ifBlank { "mp4" }
+                val resolvedTitle = task.title.takeIf {
+                    it.isNotBlank() && it != "Torrent" && it != "Magnet download"
+                } ?: file.nameWithoutExtension
+                val exportTask = if (resolvedTitle != task.title) task.copy(title = resolvedTitle) else task
+                val name = exportTask.episodeStem() + "." + ext
+                val saved = writeToDownloads(ctx, file, name, mimeForName(name), exportTask.titleFolder())
+                runCatching { workDir.deleteRecursively() }
+                DlResult(null, saved)
+            } else {
+                DlResult(file.absolutePath, null)
+            }
+        } else if (isHls) {
             val res = downloadHls(
                 masterUrl = task.url,
                 headers = headers,
@@ -1170,6 +1192,11 @@ object DownloadEngine {
         name.endsWith(".m3u8", true) -> "application/vnd.apple.mpegurl"
         name.endsWith(".ts", true) -> "video/mp2t"
         name.endsWith(".mp4", true) || name.endsWith(".m4s", true) -> "video/mp4"
+        name.endsWith(".mkv", true) -> "video/x-matroska"
+        name.endsWith(".webm", true) -> "video/webm"
+        name.endsWith(".avi", true) -> "video/x-msvideo"
+        name.endsWith(".mov", true) -> "video/quicktime"
+        name.endsWith(".m4v", true) -> "video/x-m4v"
         name.endsWith(".vtt", true) -> "text/vtt"
         else -> "application/octet-stream"
     }

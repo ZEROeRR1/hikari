@@ -59,7 +59,7 @@ object DownloadsRepository {
                 // A task that was mid-download when the process died is not
                 // running any more — surface it as paused so the user can resume.
                 if (it.status == DownloadStatus.RUNNING || it.status == DownloadStatus.CONVERTING) {
-                    it.copy(status = DownloadStatus.PAUSED, bytesPerSec = 0L)
+                    it.copy(status = DownloadStatus.PAUSED, bytesPerSec = 0L, peers = 0, seeds = 0, statusDetail = null)
                 } else {
                     it
                 }
@@ -121,7 +121,9 @@ object DownloadsRepository {
         cancelFlag(id).set(true)
         scope.launch {
             ensureLoaded(ctx)
-            update(ctx, id, force = true) { it.copy(status = DownloadStatus.PAUSED) }
+            update(ctx, id, force = true) {
+                it.copy(status = DownloadStatus.PAUSED, bytesPerSec = 0L, peers = 0, seeds = 0, statusDetail = null)
+            }
         }
     }
 
@@ -135,6 +137,9 @@ object DownloadsRepository {
                     error = null,
                     resumePartial = true,
                     bytesPerSec = 0L,
+                    peers = 0,
+                    seeds = 0,
+                    statusDetail = null,
                 )
             }
             DownloadService.start(ctx)
@@ -282,33 +287,55 @@ object DownloadsRepository {
                 task = effTask,
                 workDir = workDir,
                 onProgress = { p ->
-                    // Smoothed (EMA) transfer rate from the byte deltas between
-                    // progress callbacks, so the row can show a live speed.
-                    val now = System.currentTimeMillis()
-                    val dt = now - lastSample
-                    if (dt >= 200L) {
-                        val delta = p.doneBytes - lastBytes
-                        if (delta > 0L) {
-                            val instant = delta.toDouble() * 1000.0 / dt.toDouble()
-                            speedEma = if (speedEma <= 0.0) instant else speedEma * 0.6 + instant * 0.4
+                    val reportedSpeed = if (p.speedBytesPerSec >= 0L) {
+                        p.speedBytesPerSec
+                    } else {
+                        // Smoothed (EMA) transfer rate from the byte deltas between
+                        // progress callbacks, so the row can show a live speed.
+                        val now = System.currentTimeMillis()
+                        val dt = now - lastSample
+                        if (dt >= 200L) {
+                            val delta = p.doneBytes - lastBytes
+                            if (delta > 0L) {
+                                val instant = delta.toDouble() * 1000.0 / dt.toDouble()
+                                speedEma = if (speedEma <= 0.0) instant else speedEma * 0.6 + instant * 0.4
+                            }
+                            lastBytes = p.doneBytes
+                            lastSample = now
                         }
-                        lastBytes = p.doneBytes
-                        lastSample = now
+                        speedEma.toLong()
                     }
                     update(ctx, task.id, force = false) {
+                        val updatedTitle = if (!p.resolvedName.isNullOrBlank() &&
+                            (it.title.isBlank() || it.title == "Torrent" || it.title == "Magnet download")
+                        ) {
+                            p.resolvedName
+                        } else {
+                            it.title
+                        }
                         it.copy(
+                            title = updatedTitle,
                             bytesDone = p.doneBytes,
                             bytesTotal = if (p.totalBytes > 0) p.totalBytes else it.bytesTotal,
                             durationMs = if (p.durationMs > 0) p.durationMs else it.durationMs,
                             doneDurationMs = if (p.doneDurationMs > 0) p.doneDurationMs else it.doneDurationMs,
-                            bytesPerSec = speedEma.toLong(),
+                            bytesPerSec = reportedSpeed,
+                            peers = p.peers,
+                            seeds = p.seeds,
+                            statusDetail = p.statusDetail,
                         )
                     }
                 },
                 onConverting = {
                     Logs.log("Download", "converting ${task.id}")
                     update(ctx, task.id, force = true) {
-                        it.copy(status = DownloadStatus.CONVERTING, bytesPerSec = 0L)
+                        it.copy(
+                            status = DownloadStatus.CONVERTING,
+                            bytesPerSec = 0L,
+                            peers = 0,
+                            seeds = 0,
+                            statusDetail = null,
+                        )
                     }
                 },
                 isCancelled = { flag.get() },
@@ -318,17 +345,23 @@ object DownloadsRepository {
                 "done ${task.id} kind=${task.kind} " +
                     "local=${result.localPath ?: "-"} saved=${result.savedUri ?: "-"}",
             )
+            val latest = _tasks.value.firstOrNull { it.id == task.id } ?: task
+            val finalLocal = if (task.kind == DownloadKind.OFFLINE) {
+                relocateOffline(ctx, latest, result.localPath)
+            } else {
+                result.localPath
+            }
             update(ctx, task.id, force = true) {
                 it.copy(
                     status = DownloadStatus.DONE,
-                    // OFFLINE copies live in their title folder (see
-                    // relocateOffline); exports keep the engine's own path.
-                    localPath = if (task.kind == DownloadKind.OFFLINE) relocateOffline(ctx, task, result.localPath)
-                    else result.localPath,
+                    localPath = finalLocal,
                     savedUri = result.savedUri,
                     error = null,
                     resumePartial = false,
                     bytesPerSec = 0L,
+                    peers = 0,
+                    seeds = 0,
+                    statusDetail = null,
                     bytesDone = if (it.bytesTotal > 0) it.bytesTotal else it.bytesDone,
                     doneDurationMs = if (it.durationMs > 0) it.durationMs else it.doneDurationMs,
                 )
@@ -336,13 +369,13 @@ object DownloadsRepository {
         } catch (c: DownloadCancelledException) {
             Logs.log("Download", "cancelled ${task.id}")
             update(ctx, task.id, force = true) {
-                it.copy(status = DownloadStatus.PAUSED, error = null, bytesPerSec = 0L)
+                it.copy(status = DownloadStatus.PAUSED, error = null, bytesPerSec = 0L, peers = 0, seeds = 0, statusDetail = null)
             }
         } catch (t: Throwable) {
             if (flag.get()) {
                 Logs.log("Download", "cancelled ${task.id}")
                 update(ctx, task.id, force = true) {
-                    it.copy(status = DownloadStatus.PAUSED, error = null, bytesPerSec = 0L)
+                    it.copy(status = DownloadStatus.PAUSED, error = null, bytesPerSec = 0L, peers = 0, seeds = 0, statusDetail = null)
                 }
             } else {
                 Logs.log("Download", "failed ${task.id} — ${t.message ?: t.javaClass.simpleName}")
@@ -351,6 +384,9 @@ object DownloadsRepository {
                         status = DownloadStatus.FAILED,
                         error = t.message ?: t.javaClass.simpleName,
                         bytesPerSec = 0L,
+                        peers = 0,
+                        seeds = 0,
+                        statusDetail = null,
                     )
                 }
             }
@@ -365,7 +401,7 @@ object DownloadsRepository {
      *  the raw URL. */
     private suspend fun resolveForDownload(task: DownloadTask, flag: AtomicBoolean): DownloadTask {
         val url = task.url
-        if (url.isBlank()) return task
+        if (url.isBlank() || task.isTorrent || TorrentDownloadEngine.looksLikeTorrent(url)) return task
         // Already a media URL (extension, HLS/DASH flag, loopback proxy):
         // probing it would only burn a single-use token or waste time.
         if (!StreamProbe.needsResolve(url, false, task.isM3u8, false)) return task

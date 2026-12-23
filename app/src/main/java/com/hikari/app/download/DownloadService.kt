@@ -70,6 +70,7 @@ class DownloadService : Service() {
 
     override fun onDestroy() {
         supervisor.cancel()
+        TorrentDownloadEngine.stopIfIdle()
         super.onDestroy()
     }
 
@@ -102,6 +103,11 @@ class DownloadService : Service() {
             buildString {
                 append(active.title)
                 if (active.episodeLabel.isNotBlank()) append(" · ").append(active.episodeLabel)
+                if (active.isTorrent && !active.statusDetail.isNullOrBlank()) {
+                    append(" · ").append(active.statusDetail)
+                } else if (active.isTorrent && active.peers > 0) {
+                    append(" · ").append(active.peers).append(" peers")
+                }
                 if (pending > 1) append("  (+").append(pending - 1).append(" queued)")
             }
         } else {
