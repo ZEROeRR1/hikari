@@ -445,6 +445,7 @@
 # ---------------------------------------------------------------------------
 -keep class org.libtorrent4j.** { *; }
 -dontwarn org.libtorrent4j.**
+-dontwarn server.**
 -keepclasseswithmembernames class * { native <methods>; }
 -dontwarn org.apache.commons.compress.**
 -dontwarn org.tukaani.**
