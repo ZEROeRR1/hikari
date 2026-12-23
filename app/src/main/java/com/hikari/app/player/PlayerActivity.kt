@@ -10081,6 +10081,10 @@ class PlayerActivity : ComponentActivity() {
                             showDownloadDialog()
                         },
                         onExternal = {
+                            if (isTorrentSource(src)) {
+                                openTorrentInExternalApp(src, preferIdm = false)
+                                return@serverRow
+                            }
                             val url = src.url
                             if (url.isBlank() || !url.startsWith("http", ignoreCase = true)) {
                                 android.widget.Toast.makeText(
@@ -11164,7 +11168,12 @@ class PlayerActivity : ComponentActivity() {
             showDownloadDialog()
         }
         val onExternal: (Int) -> Unit = ext@{ i ->
-            val url = sources.getOrNull(i)?.url.orEmpty()
+            val src = sources.getOrNull(i)
+            if (src != null && isTorrentSource(src)) {
+                openTorrentInExternalApp(src, preferIdm = false)
+                return@ext
+            }
+            val url = src?.url.orEmpty()
             if (url.isBlank() || !url.startsWith("http", ignoreCase = true)) {
                 android.widget.Toast.makeText(
                     this@PlayerActivity, I18n.t("No link to open."), android.widget.Toast.LENGTH_SHORT
@@ -11196,7 +11205,10 @@ class PlayerActivity : ComponentActivity() {
                 }
                 labels.add(I18n.t("Download"))
                 acts.add { onDownload(i) }
-                if (src.url.startsWith("http", ignoreCase = true)) {
+                if (isTorrentSource(src)) {
+                    labels.add(I18n.t("Open in torrent app"))
+                    acts.add { onExternal(i) }
+                } else if (src.url.startsWith("http", ignoreCase = true)) {
                     labels.add(I18n.t("Open in browser"))
                     acts.add { onExternal(i) }
                 }
@@ -14684,6 +14696,7 @@ class PlayerActivity : ComponentActivity() {
                 ?.let { mapOf("Referer" to it) } ?: emptyMap(),
             isM3u8 = false,
             isTorrent = false,
+            infoHash = src.infoHash?.takeIf { it.isNotBlank() } ?: extractInfoHash(src.url),
             torrentStream = true,
         )
         val list = sources.toMutableList()
@@ -14887,6 +14900,9 @@ class PlayerActivity : ComponentActivity() {
             return if (src.fileIdx != null && !src.url.contains("index=")) {
                 src.url + (if (src.url.contains("?")) "&" else "?") + "index=" + src.fileIdx
             } else src.url
+        }
+        if (src.infoHash.isNullOrBlank() && src.url.startsWith("http", ignoreCase = true)) {
+            return src.url
         }
         val hash = src.infoHash ?: return ""
         val sb = StringBuilder("magnet:?xt=urn:btih:$hash")
@@ -20320,7 +20336,16 @@ class PlayerActivity : ComponentActivity() {
         // sheet then would be a window on a dead Activity.
         if (isFinishing || isDestroyed) return
         val src = sources.getOrNull(currentIndex)
-        if (src == null || src.url.isBlank() || src.isTorrent || src.torrentStream) {
+        if (src == null) {
+            Toast.makeText(this, I18n.t("This server can't be downloaded."), Toast.LENGTH_SHORT).show()
+            leaveAfterDownloadPick()
+            return
+        }
+        if (isTorrentSource(src)) {
+            showTorrentDownloadDialog(currentIndex, src)
+            return
+        }
+        if (src.url.isBlank()) {
             Toast.makeText(this, I18n.t("This server can't be downloaded."), Toast.LENGTH_SHORT).show()
             leaveAfterDownloadPick()
             return
@@ -20546,12 +20571,272 @@ class PlayerActivity : ComponentActivity() {
     private fun episodeLabel(): String =
         findViewById<TextView>(R.id.subtitle_text)?.text?.toString().orEmpty()
 
+    private fun isTorrentSource(src: PlayerSource): Boolean =
+        src.isTorrent ||
+            src.torrentStream ||
+            !src.infoHash.isNullOrBlank() ||
+            src.url.startsWith("magnet:", ignoreCase = true) ||
+            src.url.substringBefore('?').substringBefore('#').lowercase().endsWith(".torrent")
+
+    private fun extractInfoHash(raw: String): String? {
+        if (raw.isBlank()) return null
+        val m = Regex("btih:([A-Za-z0-9]{32,40})", RegexOption.IGNORE_CASE).find(raw)
+        if (m != null) return m.groupValues[1]
+        val trimmed = raw.trim()
+        if (Regex("^[A-Fa-f0-9]{40}$").matches(trimmed) ||
+            Regex("^[A-Z2-7]{32}$", RegexOption.IGNORE_CASE).matches(trimmed)
+        ) {
+            return trimmed
+        }
+        return null
+    }
+
+    /** Builds a clean magnet or .torrent link suitable for 3rd-party managers
+     *  (1DM+, Flud, LibreTorrent, etc.) and clipboard copy. Works both before
+     *  and after TorrServer converts the row to a local stream URL. */
+    private fun torrentTransferLink(src: PlayerSource): String {
+        if (src.url.startsWith("magnet:", ignoreCase = true)) {
+            return src.url
+        }
+        if (src.url.startsWith("http", ignoreCase = true) && !isLoopbackHost(src.url)) {
+            val lowPath = src.url.substringBefore('?').substringBefore('#').lowercase()
+            if (lowPath.endsWith(".torrent") || src.infoHash.isNullOrBlank()) {
+                return src.url
+            }
+        }
+        val hash = src.infoHash?.trim()?.takeIf { it.isNotBlank() }
+            ?: runCatching {
+                val linkParam = android.net.Uri.parse(src.url).getQueryParameter("link").orEmpty()
+                if (linkParam.startsWith("magnet:", ignoreCase = true)) return linkParam
+                if (linkParam.startsWith("http", ignoreCase = true)) return linkParam
+                extractInfoHash(linkParam)
+            }.getOrNull()
+            ?: return ""
+        val sb = StringBuilder("magnet:?xt=urn:btih:$hash")
+        val dn = src.name.ifBlank { playingTitle }
+        if (dn.isNotBlank()) {
+            sb.append("&dn=").append(java.net.URLEncoder.encode(dn, "UTF-8"))
+        }
+        val trackers = (src.trackers + TORRENT_TRACKERS).distinct()
+        for (t in trackers) {
+            val clean = t.removePrefix("tracker:")
+            if (clean.startsWith("http://") || clean.startsWith("https://") || clean.startsWith("udp://")) {
+                sb.append("&tr=").append(java.net.URLEncoder.encode(clean, "UTF-8"))
+            }
+        }
+        return sb.toString()
+    }
+
+    /** Download menu for torrent sources: supports Hikari's built-in downloader
+     *  (via local TorrServer HTTP stream) and 3rd-party torrent/download apps. */
+    private fun showTorrentDownloadDialog(index: Int, src: PlayerSource) {
+        if (isFinishing || isDestroyed) return
+        val label = episodeLabel()
+        var picked = false
+        showGlassMenu(
+            I18n.t("Download torrent"),
+            listOf(
+                GlassOption(
+                    I18n.t("In Hikari"),
+                    I18n.t("Built-in downloader for offline watch"),
+                    iconRes = R.drawable.ic_download, marker = RowMarker.ICON, chevron = true,
+                ),
+                GlassOption(
+                    I18n.t("Phone storage"),
+                    I18n.t("Built-in downloader to Downloads folder"),
+                    iconRes = R.drawable.ic_download, marker = RowMarker.ICON, chevron = true,
+                ),
+                GlassOption(
+                    I18n.t("External manager"),
+                    I18n.t("Send torrent link to 1DM or torrent app"),
+                    iconRes = R.drawable.ic_download, marker = RowMarker.ICON, chevron = true,
+                ),
+                GlassOption(
+                    I18n.t("Other torrent app"),
+                    I18n.t("Choose Flud, LibreTorrent, or another client"),
+                    iconRes = R.drawable.ic_external, marker = RowMarker.ICON, chevron = true,
+                ),
+                GlassOption(
+                    I18n.t("Copy magnet link"),
+                    I18n.t("Copy link to paste into any app"),
+                    iconRes = R.drawable.ic_download, marker = RowMarker.ICON,
+                ),
+            ),
+            message = (if (label.isBlank()) "" else "$label\n") +
+                I18n.t("How do you want to download this torrent?"),
+            hint = I18n.t("Built-in download uses Hikari's native BitTorrent engine (full swarm speed & resume)."),
+            iconRes = R.drawable.ic_download,
+            onDialog = { dlg ->
+                dlg.setOnDismissListener { if (!picked && downloadPickMode) leaveAfterDownloadPick() }
+            },
+        ) { which ->
+            picked = true
+            when (which) {
+                0 -> startTorrentBuiltInDownload(index, src, DownloadKind.OFFLINE)
+                1 -> startTorrentBuiltInDownload(index, src, DownloadKind.EXPORT)
+                2 -> openTorrentInExternalApp(src, preferIdm = true)
+                3 -> openTorrentInExternalApp(src, preferIdm = false)
+                4 -> copyTorrentLink(src)
+            }
+        }
+    }
+
+    /** Queues a torrent source directly into Hikari's native libtorrent4j
+     *  download engine (rarest-first, multi-peer, pause/resume) without
+     *  routing through TorrServer's sequential streamer. */
+    private fun startTorrentBuiltInDownload(index: Int, src: PlayerSource, kind: DownloadKind) {
+        val link = torrentTransferLink(src)
+        if (link.isBlank()) {
+            Toast.makeText(this, I18n.t("No torrent link available."), Toast.LENGTH_SHORT).show()
+            leaveAfterDownloadPick()
+            return
+        }
+        val providerId = historyEntry?.providerId.orEmpty()
+        val mediaId = historyEntry?.mediaId ?: src.infoHash ?: link
+        val episodeId = historyEntry?.episodeId.orEmpty()
+        val task = DownloadTask(
+            id = DownloadTask.idFor(providerId.ifBlank { "torrent" }, mediaId, episodeId, kind),
+            title = historyEntry?.title
+                ?: intent.getStringExtra("title").orEmpty().ifBlank { src.name.ifBlank { "Torrent" } },
+            episodeLabel = episodeLabel(),
+            poster = historyEntry?.posterUrl,
+            providerId = providerId,
+            mediaId = mediaId,
+            episodeId = episodeId,
+            sourceName = src.name.ifBlank { "Torrent" },
+            url = link,
+            headers = src.headers,
+            isM3u8 = false,
+            isTorrent = true,
+            torrentFileIdx = src.fileIdx ?: -1,
+            torrentFileHint = src.torrentFileHint.orEmpty(),
+            torrentFileSize = src.torrentFileSize,
+            subtitles = src.subtitles,
+            kind = kind,
+            status = DownloadStatus.QUEUED,
+            createdAt = System.currentTimeMillis(),
+            resumePartial = false,
+        )
+        val queued = runCatching { DownloadsRepository.enqueue(this, task) }
+        if (queued.isFailure) {
+            Toast.makeText(this, I18n.t("Could not start the torrent download."), Toast.LENGTH_SHORT).show()
+            leaveAfterDownloadPick()
+            return
+        }
+        requestNotificationPermission()
+        Toast.makeText(
+            this,
+            if (kind == DownloadKind.EXPORT) I18n.t("Torrent download started (phone storage)…")
+            else I18n.t("Torrent download started (offline)…"),
+            Toast.LENGTH_SHORT,
+        ).show()
+        leaveAfterDownloadPick()
+    }
+
+    /** Transfers a magnet or .torrent link directly to 1DM+ or any installed
+     *  3rd-party torrent app via Android ACTION_VIEW. */
+    private fun openTorrentInExternalApp(src: PlayerSource, preferIdm: Boolean) {
+        val link = torrentTransferLink(src)
+        if (link.isBlank()) {
+            Toast.makeText(this, I18n.t("No torrent link available."), Toast.LENGTH_SHORT).show()
+            leaveAfterDownloadPick()
+            return
+        }
+        runCatching {
+            stopDualAudio()
+            player?.let {
+                it.playWhenReady = false
+                it.pause()
+            }
+        }
+        val uri = android.net.Uri.parse(link)
+        val baseIntent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+        }
+        var launched = false
+        if (preferIdm) {
+            val idmPackages = listOf(
+                "idm.internet.download.manager.plus",     // 1DM+
+                "idm.internet.download.manager",          // 1DM (Free)
+                "idm.internet.download.manager.adm.lite"  // 1DM Lite
+            )
+            for (pkg in idmPackages) {
+                val installed = try {
+                    packageManager.getPackageInfo(pkg, 0)
+                    true
+                } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+                    false
+                }
+                if (!installed) continue
+                val pkgIntent = android.content.Intent(baseIntent).setPackage(pkg)
+                if (pkgIntent.resolveActivity(packageManager) != null) {
+                    if (runCatching { startActivity(pkgIntent) }.isSuccess) {
+                        launched = true
+                        break
+                    }
+                }
+            }
+        }
+        if (!launched) {
+            launched = runCatching {
+                startActivity(
+                    android.content.Intent.createChooser(
+                        baseIntent,
+                        I18n.t("Open torrent link with"),
+                    )
+                )
+            }.isSuccess
+        }
+        if (!launched) {
+            runCatching {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("Torrent link", link))
+            }
+            Toast.makeText(
+                this,
+                I18n.t("No torrent app found — magnet link copied."),
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+        leaveAfterDownloadPick()
+    }
+
+    private fun copyTorrentLink(src: PlayerSource) {
+        val link = torrentTransferLink(src)
+        if (link.isBlank()) {
+            Toast.makeText(this, I18n.t("No torrent link available."), Toast.LENGTH_SHORT).show()
+            leaveAfterDownloadPick()
+            return
+        }
+        runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("Torrent link", link))
+            Toast.makeText(this, I18n.t("Magnet link copied."), Toast.LENGTH_SHORT).show()
+        }
+        leaveAfterDownloadPick()
+    }
+
     /** Queues a download of the CURRENT server. The task id is per episode +
      *  destination, so re-downloading an episode replaces the old entry rather
      *  than piling up duplicates. */
     private fun startDownload(kind: DownloadKind, preferredHeight: Int, preferredBandwidth: Long, preferredAudio: String = "") {
         val src = sources.getOrNull(currentIndex) ?: return
-        if (src.url.isBlank() || src.isTorrent || src.torrentStream) {
+        if (isTorrentSource(src)) {
+            startTorrentBuiltInDownload(currentIndex, src, kind)
+            return
+        }
+        enqueueDownloadTask(src, kind, preferredHeight, preferredBandwidth, preferredAudio)
+    }
+
+    private fun enqueueDownloadTask(
+        src: PlayerSource,
+        kind: DownloadKind,
+        preferredHeight: Int,
+        preferredBandwidth: Long,
+        preferredAudio: String = "",
+    ) {
+        if (src.url.isBlank() || src.url.startsWith("magnet:", ignoreCase = true)) {
             Toast.makeText(this, I18n.t("This server can't be downloaded."), Toast.LENGTH_SHORT).show()
             leaveAfterDownloadPick()
             return
@@ -20559,6 +20844,9 @@ class PlayerActivity : ComponentActivity() {
         val providerId = historyEntry?.providerId.orEmpty()
         val mediaId = historyEntry?.mediaId ?: src.url
         val episodeId = historyEntry?.episodeId.orEmpty()
+        val isHls = !src.torrentStream && (
+            src.isM3u8 || src.url.substringBefore('?').lowercase().contains(".m3u8")
+        )
         val task = DownloadTask(
             id = DownloadTask.idFor(providerId.ifBlank { "player" }, mediaId, episodeId, kind),
             title = historyEntry?.title
@@ -20571,8 +20859,7 @@ class PlayerActivity : ComponentActivity() {
             sourceName = src.name,
             url = src.url,
             headers = src.headers,
-            isM3u8 = src.isM3u8 ||
-                src.url.substringBefore('?').lowercase().contains(".m3u8"),
+            isM3u8 = isHls,
             subtitles = src.subtitles,
             preferredHeight = preferredHeight,
             preferredBandwidth = preferredBandwidth,
@@ -20641,8 +20928,12 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun openInExternalManager() {
-        val rawSrc = sources.getOrNull(currentIndex)
-        if (rawSrc == null || rawSrc.url.isBlank()) return
+        val rawSrc = sources.getOrNull(currentIndex) ?: return
+        if (isTorrentSource(rawSrc)) {
+            openTorrentInExternalApp(rawSrc, preferIdm = true)
+            return
+        }
+        if (rawSrc.url.isBlank()) return
         val normUrl = normalizeDownloadableUrl(rawSrc.url)
         val isM3u8 = rawSrc.isM3u8 ||
             normUrl.substringBefore('?').substringBefore('#').lowercase().endsWith(".m3u8") ||
@@ -21675,28 +21966,7 @@ class PlayerActivity : ComponentActivity() {
          *  set the CloudStream engine itself ships (see its Torrent.kt) —
          *  magnet-supplied trackers ride the same announce, so nothing here
          *  can crowd out an addon's own. */
-        private val TORRENT_TRACKERS = listOf(
-            "udp://tracker.opentrackr.org:1337/announce",
-            "udp://open.demonii.com:1337/announce",
-            "udp://tracker.openbittorrent.com:6969/announce",
-            "udp://exodus.desync.com:6969/announce",
-            "https://tracker.gbitt.info:443/announce",
-            "http://tracker.openbittorrent.com:80/announce",
-            "udp://open.tracker.cl:1337/announce",
-            "udp://opentracker.i2p.rocks:6969/announce",
-            "udp://open.stealth.si:80/announce",
-            "udp://tracker.tiny-vps.com:6969/announce",
-            "udp://tracker.theoks.net:6969/announce",
-            "udp://tracker.dump.cl:6969/announce",
-            "udp://tracker.bittor.pw:1337/announce",
-            "udp://explodie.org:6969/announce",
-            "udp://uploads.gamecoast.net:6969/announce",
-            "udp://tracker1.bt.moack.co.kr:80/announce",
-            "https://tracker2.ctix.cn/announce",
-            "https://tracker1.520.jp:443/announce",
-            "udp://tracker-udp.gbitt.info:80/announce",
-            "http://tracker.gbitt.info:80/announce",
-        )
+        private val TORRENT_TRACKERS = com.hikari.app.download.TorrentDownloadEngine.TRACKERS
 
         // Pre-compiled Regex patterns (avoid Pattern.compile() allocations on UI/hot paths)
         private val RE_TD_ID = Regex("[?&]id=(\\d+)")
