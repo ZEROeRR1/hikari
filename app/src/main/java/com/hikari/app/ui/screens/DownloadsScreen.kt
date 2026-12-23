@@ -1,10 +1,13 @@
 package com.hikari.app.ui.screens
 import com.hikari.app.i18n.tr
 
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -20,22 +23,33 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,6 +66,7 @@ import com.hikari.app.download.DownloadKind
 import com.hikari.app.download.DownloadStatus
 import com.hikari.app.download.DownloadTask
 import com.hikari.app.download.DownloadsRepository
+import com.hikari.app.download.TorrentDownloadEngine
 import com.hikari.app.player.PlayerActivity
 import com.hikari.app.ui.PosterLoader
 import com.hikari.app.ui.components.EmptyState
@@ -65,6 +80,8 @@ fun DownloadsScreen(nav: NavHostController, embedded: Boolean = false) {
     val context = LocalContext.current
     val tasks by DownloadsRepository.tasks.collectAsState()
     LaunchedEffect(Unit) { DownloadsRepository.ensureLoaded(context) }
+
+    var showAddMagnet by remember { mutableStateOf(false) }
 
     val active = tasks.filter { it.status != DownloadStatus.DONE }
     val done = tasks.filter { it.status == DownloadStatus.DONE }
@@ -84,22 +101,46 @@ fun DownloadsScreen(nav: NavHostController, embedded: Boolean = false) {
             bottom = LocalTaskbarInset.current + 16.dp,
         )
     ) {
-        // Inside the merged My Stuff tab the strip names the section, so the
-        // page title is only drawn when this screen stands on its own.
-        if (!embedded) {
-            item {
-                Text(
-                    tr("Downloads"),
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(bottom = 12.dp)
-                )
+        item(key = "downloads-header-bar") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                if (!embedded) {
+                    Text(
+                        tr("Downloads"),
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                } else {
+                    Spacer(Modifier.width(1.dp))
+                }
+                FilledTonalButton(
+                    onClick = { showAddMagnet = true },
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(tr("Add magnet"))
+                }
             }
         }
         if (tasks.isEmpty()) {
             item {
                 EmptyState(
-                    title = tr("No downloads yet"),                    subtitle = tr("Tap the Download button while watching a video to save it for " + "offline viewing inside Hikari, or into your phone's Downloads folder."),
+                    title = tr("No downloads yet"),
+                    subtitle = tr(
+                        "Tap the Download button while watching a video to save it for " +
+                            "offline viewing inside Hikari, into your phone's Downloads folder, " +
+                            "or tap Add magnet above to paste a torrent link directly."
+                    ),
                     actionLabel = tr("Browse"),
                     action = { Routes.navigateTab(nav, Routes.HOME) }
                 )
@@ -161,6 +202,151 @@ fun DownloadsScreen(nav: NavHostController, embedded: Boolean = false) {
             item { Spacer(Modifier.height(24.dp)) }
         }
     }
+
+    if (showAddMagnet) {
+        AddMagnetDialog(
+            onDismiss = { showAddMagnet = false },
+            onStart = { rawLink, customTitle, kind ->
+                val normalized = TorrentDownloadEngine.normalizeInput(rawLink)
+                if (normalized.isBlank()) return@AddMagnetDialog
+                val title = customTitle.trim()
+                    .ifBlank { TorrentDownloadEngine.displayNameFromLink(normalized) }
+                    .ifBlank { "Torrent" }
+                val task = DownloadTask(
+                    id = DownloadTask.idFor("magnet", normalized, "", kind),
+                    title = title,
+                    providerId = "magnet",
+                    mediaId = normalized,
+                    sourceName = "Torrent",
+                    url = normalized,
+                    isM3u8 = false,
+                    isTorrent = true,
+                    kind = kind,
+                    status = DownloadStatus.QUEUED,
+                    createdAt = System.currentTimeMillis(),
+                    resumePartial = false,
+                )
+                DownloadsRepository.enqueue(context, task)
+                Toast.makeText(
+                    context,
+                    if (kind == DownloadKind.EXPORT) "Torrent download started (phone storage)…"
+                    else "Torrent download started (offline)…",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                showAddMagnet = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun AddMagnetDialog(
+    onDismiss: () -> Unit,
+    onStart: (link: String, title: String, kind: DownloadKind) -> Unit,
+) {
+    val context = LocalContext.current
+
+    fun readClipboard(): String = runCatching {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+    }.getOrDefault("")
+
+    val initialClip = remember {
+        readClipboard().takeIf { TorrentDownloadEngine.looksLikeTorrent(it) }.orEmpty()
+    }
+    var link by remember { mutableStateOf(initialClip) }
+    var title by remember { mutableStateOf(TorrentDownloadEngine.displayNameFromLink(initialClip)) }
+    var kind by remember { mutableStateOf(DownloadKind.EXPORT) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("Add magnet or torrent")) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = link,
+                    onValueChange = { next ->
+                        link = next
+                        errorMsg = null
+                        if (title.isBlank()) {
+                            val dn = TorrentDownloadEngine.displayNameFromLink(next)
+                            if (dn.isNotBlank()) title = dn
+                        }
+                    },
+                    label = { Text(tr("Magnet link, hash, or .torrent URL")) },
+                    placeholder = { Text("magnet:?xt=urn:btih:…") },
+                    singleLine = false,
+                    maxLines = 3,
+                    trailingIcon = {
+                        IconButton(onClick = {
+                            val clip = readClipboard()
+                            if (clip.isNotBlank()) {
+                                link = clip
+                                errorMsg = null
+                                val dn = TorrentDownloadEngine.displayNameFromLink(clip)
+                                if (dn.isNotBlank()) title = dn
+                            }
+                        }) {
+                            Icon(
+                                Icons.Filled.ContentPaste,
+                                contentDescription = tr("Paste"),
+                            )
+                        }
+                    },
+                    isError = errorMsg != null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text(tr("Title (optional)")) },
+                    placeholder = { Text(tr("Auto-detected from torrent")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = kind == DownloadKind.OFFLINE,
+                        onClick = { kind = DownloadKind.OFFLINE },
+                        label = { Text(tr("In Hikari")) },
+                    )
+                    FilterChip(
+                        selected = kind == DownloadKind.EXPORT,
+                        onClick = { kind = DownloadKind.EXPORT },
+                        label = { Text(tr("Phone storage")) },
+                    )
+                }
+                if (errorMsg != null) {
+                    Text(
+                        errorMsg!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                val normalized = TorrentDownloadEngine.normalizeInput(link)
+                if (normalized.isBlank()) {
+                    errorMsg = "Enter a valid magnet:? link, infohash, or .torrent URL."
+                } else {
+                    onStart(normalized, title, kind)
+                }
+            }) {
+                Text(tr("Download"))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(tr("Cancel"))
+            }
+        },
+    )
 }
 
 @Composable
@@ -214,7 +400,7 @@ private fun DownloadRow(t: DownloadTask, onDelete: () -> Unit) {
             )
             val subtitle = buildString {
                 if (t.episodeLabel.isNotBlank()) append(t.episodeLabel).append("  ·  ")
-                append(t.sourceName.ifBlank { "Server" })
+                append(t.sourceName.ifBlank { if (t.isTorrent) "Torrent" else "Server" })
             }
             Text(
                 subtitle,
@@ -327,16 +513,25 @@ private fun statusLine(t: DownloadTask): String {
     return when (t.status) {
         DownloadStatus.QUEUED -> "Queued"
         DownloadStatus.RUNNING -> buildString {
-            append("Downloading")
-            if (t.progress > 0f) append(" · $pct%")
+            val detail = t.statusDetail?.takeIf { it.isNotBlank() }
+            if (detail != null) {
+                append(detail)
+            } else {
+                append("Downloading")
+                if (t.progress > 0f) append(" · $pct%")
+            }
             if (t.bytesDone > 0 && t.bytesTotal > 0) {
                 append(" · ").append(fmtBytes(t.bytesDone)).append(" / ").append(fmtBytes(t.bytesTotal))
             }
             if (t.bytesPerSec > 0L) append(" · ").append(fmtSpeed(t.bytesPerSec))
+            if (t.isTorrent && t.peers > 0) {
+                append(" · ").append(t.peers).append(" peers")
+                if (t.seeds > 0) append(" (").append(t.seeds).append(" seeds)")
+            }
             if (t.kind == DownloadKind.EXPORT) append("  →  phone storage")
         }
         DownloadStatus.CONVERTING -> buildString {
-            append("Converting")
+            append(if (t.isTorrent) "Saving" else "Converting")
             if (t.kind == DownloadKind.EXPORT) append("  →  phone storage")
         }
         DownloadStatus.PAUSED -> "Paused" + if (t.progress > 0f) " · $pct%" else ""
