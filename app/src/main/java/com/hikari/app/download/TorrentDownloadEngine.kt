@@ -1,5 +1,6 @@
 package com.hikari.app.download
 
+import android.content.Context
 import com.hikari.app.data.Logs
 import com.hikari.app.net.Http
 import com.hikari.app.net.PlayerHttp
@@ -9,6 +10,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import org.libtorrent4j.AddTorrentParams
+import org.libtorrent4j.AlertListener
 import org.libtorrent4j.AnnounceEntry
 import org.libtorrent4j.Priority
 import org.libtorrent4j.SessionManager
@@ -18,6 +21,9 @@ import org.libtorrent4j.TcpEndpoint
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
 import org.libtorrent4j.TorrentStatus
+import org.libtorrent4j.alerts.Alert
+import org.libtorrent4j.alerts.AlertType
+import org.libtorrent4j.alerts.SaveResumeDataAlert
 import org.libtorrent4j.swig.settings_pack
 import org.libtorrent4j.swig.torrent_flags_t
 import java.io.File
@@ -25,27 +31,33 @@ import java.io.IOException
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Full native BitTorrent download engine powered by libtorrent4j (the same C++
- * libtorrent core used by LibreTorrent).
+ * Unified native BitTorrent engine powered by libtorrent4j 2.1.0-39.
  *
- * Uses rarest-first out-of-order piece selection across up to 200 concurrent
- * peers, DHT + PEX + LSD + uTP/TCP, all-tracker announce, single-file priority
- * targeting (skipping sidecar images/samples/.nfo), and on-disk piece-level
- * resume across pauses or process restarts.
+ * Tuned for maximum throughput on mobile 4G/5G and Wi-Fi networks:
+ *  - Persistent DHT routing table across sessions (instant peer discovery)
+ *  - Piece-level fast-resume (`resume.dat`) via SaveResumeDataAlert (no re-hashing)
+ *  - Random high listen port + RC4/MSE protocol encryption against ISP throttling
+ *  - Active DHT alongside trackers (`use_dht_as_fallback = false`) + PEX + LSD
+ *  - TCP-preferred mixed-mode congestion (`mixed_mode_algorithm = 0`) so mobile
+ *    uTP latency jitter never throttles fast TCP seeders
+ *  - Deep I/O & request queues (300 peers, 2500 out-requests, 16 MiB disk queue, 4 AIO threads)
+ *  - Up-to-date public trackers with automatic daily background refresh
  */
 object TorrentDownloadEngine {
 
     private val sessionLock = Any()
     private var sessionManager: SessionManager? = null
-    private val activeDownloads = AtomicInteger(0)
+    private val activeUsers = AtomicInteger(0)
 
-    /** Serializes two tasks that happen to share the exact same infoHash
-     *  (e.g., two episodes from one season pack) while letting distinct
-     *  torrents run completely in parallel. */
+    /** Serializes two tasks sharing the exact same infoHash (e.g. two episodes
+     *  from one season pack) while distinct torrents run fully in parallel. */
     private val hashLocks = ConcurrentHashMap<String, Mutex>()
 
     private val VIDEO_EXTENSIONS = setOf(
@@ -58,28 +70,100 @@ object TorrentDownloadEngine {
     private val RE_BTIH = Regex("btih:([A-Za-z0-9]{32,40})", RegexOption.IGNORE_CASE)
     private val RE_DN = Regex("(?:^|[?&])dn=([^&]+)")
 
-    /** Active public trackers added to every torrent so magnets without
-     *  trackers (or with stale ones) connect to peers within seconds. */
+    private const val DHT_STATE_FILENAME = "hikari_torrent_session.state"
+    private const val TRACKERS_CACHE_FILENAME = "hikari_trackers_best.txt"
+    private const val TRACKERS_REFRESH_MS = 24L * 60L * 60L * 1000L
+    private const val TRACKERS_FEED_URL =
+        "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt"
+
+    private const val DHT_BOOTSTRAP_NODES =
+        "dht.libtorrent.org:25401,router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881"
+
+    /** Verified high-uptime public trackers (ngosang trackers_best.txt). */
     val TRACKERS = listOf(
-        "udp://tracker.opentrackr.org:1337/announce",
-        "udp://open.demonii.com:1337/announce",
         "udp://open.stealth.si:80/announce",
-        "udp://exodus.desync.com:6969/announce",
+        "udp://tracker.opentrackr.org:1337/announce",
         "udp://tracker.torrent.eu.org:451/announce",
-        "udp://tracker.openbittorrent.com:6969/announce",
-        "udp://explodie.org:6969/announce",
-        "udp://tracker.tiny-vps.com:6969/announce",
-        "udp://tracker.theoks.net:6969/announce",
-        "udp://tracker.bittor.pw:1337/announce",
-        "udp://uploads.gamecoast.net:6969/announce",
+        "udp://open.demonii.com:1337/announce",
+        "udp://open.tracker.cl:1337/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://tracker.qu.ax:6969/announce",
         "udp://tracker-udp.gbitt.info:80/announce",
-        "https://tracker.gbitt.info:443/announce",
-        "http://tracker.gbitt.info:80/announce",
-        "http://tracker.openbittorrent.com:80/announce",
-        "https://tracker.tamersunion.org:443/announce",
-        "https://tracker.loligirl.cn:443/announce",
-        "udp://tracker1.bt.moack.co.kr:80/announce",
+        "udp://tracker.theoks.net:6969/announce",
+        "udp://tracker.corpscorp.online:80/announce",
+        "udp://tracker.startwork.cv:1337/announce",
+        "udp://tracker.bittor.pw:1337/announce",
+        "udp://tracker2.dler.org:80/announce",
+        "http://tracker.dler.org:6969/announce",
+        "https://tracker.dler.com:443/announce",
+        "udp://explodie.org:6969/announce",
+        "udp://tracker.t-rb.org:6969/announce",
+        "https://tracker.ixuexi.click:443/announce",
+        "https://tracker.edkj.club:443/announce",
+        "https://tracker.aburaya.live:443/announce",
     )
+
+    @Volatile
+    private var cachedTrackers: List<String> = TRACKERS
+    private val trackersRefreshing = AtomicBoolean(false)
+
+    /** Returns the freshest known tracker list (baked-in + cached daily feed). */
+    fun activeTrackers(ctx: Context? = null): List<String> {
+        if (ctx != null) maybeRefreshTrackersAsync(ctx.applicationContext)
+        return cachedTrackers
+    }
+
+    private fun maybeRefreshTrackersAsync(appCtx: Context) {
+        val cacheFile = File(appCtx.noBackupFilesDir, TRACKERS_CACHE_FILENAME)
+        if (cachedTrackers === TRACKERS && cacheFile.exists() && cacheFile.length() > 0L) {
+            runCatching {
+                val loaded = parseTrackerLines(cacheFile.readText())
+                if (loaded.size >= 8) cachedTrackers = (loaded + TRACKERS).distinct().take(32)
+            }
+        }
+        val stale = !cacheFile.exists() || (System.currentTimeMillis() - cacheFile.lastModified() > TRACKERS_REFRESH_MS)
+        if (!stale || !trackersRefreshing.compareAndSet(false, true)) return
+
+        Thread({
+            try {
+                val req = Request.Builder()
+                    .url(TRACKERS_FEED_URL)
+                    .header("User-Agent", Http.UA)
+                    .build()
+                PlayerHttp.client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val body = resp.body?.string().orEmpty()
+                    val fresh = parseTrackerLines(body)
+                    if (fresh.size >= 8) {
+                        val merged = (fresh + TRACKERS).distinct().take(32)
+                        cachedTrackers = merged
+                        val tmp = File(appCtx.noBackupFilesDir, "$TRACKERS_CACHE_FILENAME.tmp")
+                        tmp.writeText(fresh.joinToString("\n"))
+                        tmp.renameTo(cacheFile)
+                        Logs.log("TorrentDL", "refreshed ${fresh.size} public trackers")
+                    }
+                }
+            } catch (_: Throwable) {
+                // Silent fallback to baked-in TRACKERS
+            } finally {
+                trackersRefreshing.set(false)
+            }
+        }, "hikari-tracker-sync").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun parseTrackerLines(raw: String): List<String> =
+        raw.lineSequence()
+            .map { it.trim() }
+            .filter {
+                it.startsWith("udp://", ignoreCase = true) ||
+                    it.startsWith("https://", ignoreCase = true) ||
+                    it.startsWith("http://", ignoreCase = true)
+            }
+            .distinct()
+            .toList()
 
     fun looksLikeTorrent(raw: String): Boolean {
         val s = raw.trim()
@@ -127,111 +211,193 @@ object TorrentDownloadEngine {
         return ""
     }
 
-    private fun ensureSession(): SessionManager {
+    internal fun acquireSession(ctx: Context?): SessionManager {
+        activeUsers.incrementAndGet()
+        return try {
+            ensureSession(ctx?.applicationContext)
+        } catch (t: Throwable) {
+            activeUsers.decrementAndGet()
+            throw t
+        }
+    }
+
+    internal fun releaseSession() {
+        val remaining = activeUsers.decrementAndGet()
+        if (remaining < 0) activeUsers.set(0)
+    }
+
+    private fun buildTunedSettings(listenPort: Int): SettingsPack {
+        val sp = SettingsPack()
+            .connectionsLimit(300)
+            .activeDownloads(10)
+            .activeSeeds(4)
+            .activeLimit(20)
+            .downloadRateLimit(0)
+            .uploadRateLimit(0)
+            .maxPeerlistSize(1000)
+
+        // Random high port + explicit DHT bootstrap + DHT always active alongside trackers
+        sp.setString(
+            settings_pack.string_types.listen_interfaces.swigValue(),
+            "0.0.0.0:$listenPort,[::]:$listenPort",
+        )
+        sp.setString(
+            settings_pack.string_types.dht_bootstrap_nodes.swigValue(),
+            DHT_BOOTSTRAP_NODES,
+        )
+        sp.setBoolean(settings_pack.bool_types.enable_dht.swigValue(), true)
+        setBoolIfPresent(sp, "use_dht_as_fallback", false)
+        sp.setBoolean(settings_pack.bool_types.announce_to_all_trackers.swigValue(), true)
+        sp.setBoolean(settings_pack.bool_types.announce_to_all_tiers.swigValue(), true)
+        sp.setBoolean(settings_pack.bool_types.prefer_udp_trackers.swigValue(), true)
+        sp.setBoolean(settings_pack.bool_types.enable_lsd.swigValue(), true)
+        sp.setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), true)
+        sp.setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), true)
+
+        // Prevent mobile uTP latency jitter from throttling TCP seeders (0 = prefer_tcp)
+        sp.setInteger(settings_pack.int_types.mixed_mode_algorithm.swigValue(), 0)
+        // Protocol encryption + RC4 preference to resist carrier BitTorrent shaping
+        sp.setInteger(settings_pack.int_types.in_enc_policy.swigValue(), 1)
+        sp.setInteger(settings_pack.int_types.out_enc_policy.swigValue(), 1)
+        sp.setInteger(settings_pack.int_types.allowed_enc_level.swigValue(), 3)
+        sp.setBoolean(settings_pack.bool_types.prefer_rc4.swigValue(), true)
+
+        // Swarm & disk I/O throughput tuning (exceeds stock LibreTorrent mobile defaults)
+        sp.setBoolean(settings_pack.bool_types.allow_multiple_connections_per_ip.swigValue(), true)
+        sp.setBoolean(settings_pack.bool_types.prioritize_partial_pieces.swigValue(), true)
+        sp.setBoolean(settings_pack.bool_types.strict_end_game_mode.swigValue(), false)
+        sp.setBoolean(settings_pack.bool_types.rate_limit_ip_overhead.swigValue(), false)
+        sp.setBoolean(settings_pack.bool_types.dont_count_slow_torrents.swigValue(), true)
+        sp.setBoolean(settings_pack.bool_types.close_redundant_connections.swigValue(), true)
+        sp.setInteger(settings_pack.int_types.connection_speed.swigValue(), 150)
+        sp.setInteger(settings_pack.int_types.max_out_request_queue.swigValue(), 2500)
+        sp.setInteger(settings_pack.int_types.max_queued_disk_bytes.swigValue(), 16 * 1024 * 1024)
+        sp.setInteger(settings_pack.int_types.aio_threads.swigValue(), 4)
+        sp.setInteger(settings_pack.int_types.send_buffer_watermark.swigValue(), 1024 * 1024)
+        sp.setInteger(settings_pack.int_types.send_buffer_low_watermark.swigValue(), 256 * 1024)
+        sp.setInteger(settings_pack.int_types.peer_connect_timeout.swigValue(), 7)
+        sp.setInteger(settings_pack.int_types.request_timeout.swigValue(), 10)
+        sp.setInteger(settings_pack.int_types.unchoke_slots_limit.swigValue(), 16)
+        sp.setInteger(settings_pack.int_types.max_failcount.swigValue(), 2)
+        return sp
+    }
+
+
+    /** Sets an optional libtorrent bool setting without hard-linking deprecated
+     *  enum constants that may be compiled out in libtorrent 2.0 builds. */
+    private fun setBoolIfPresent(sp: SettingsPack, fieldName: String, value: Boolean) {
+        runCatching {
+            val enumVal = settings_pack.bool_types::class.java.getField(fieldName).get(null)
+            if (enumVal is settings_pack.bool_types) {
+                sp.setBoolean(enumVal.swigValue(), value)
+            }
+        }
+    }
+
+    private fun loadPersistedSessionParams(appCtx: Context?, sp: SettingsPack): Pair<SessionParams, Boolean> {
+        val stateFile = appCtx?.let { File(it.noBackupFilesDir, DHT_STATE_FILENAME) }
+        if (stateFile != null && stateFile.exists() && stateFile.length() in 1L..2_097_152L) {
+            val loaded = runCatching {
+                val bytes = stateFile.readBytes()
+                SessionParams::class.java
+                    .getConstructor(ByteArray::class.java)
+                    .newInstance(bytes)
+            }.getOrNull()
+            if (loaded != null) return loaded to true
+        }
+        return SessionParams(sp) to false
+    }
+
+    private fun saveSessionState(sm: SessionManager, appCtx: Context?) {
+        val dir = appCtx?.noBackupFilesDir ?: return
+        runCatching {
+            val state = sm.saveState()
+            if (state != null && state.isNotEmpty()) {
+                val tmp = File(dir, "$DHT_STATE_FILENAME.tmp")
+                val dst = File(dir, DHT_STATE_FILENAME)
+                tmp.writeBytes(state)
+                if (!tmp.renameTo(dst)) {
+                    dst.writeBytes(state)
+                    tmp.delete()
+                }
+            }
+        }
+    }
+
+    private fun ensureSession(appCtx: Context?): SessionManager {
+        if (appCtx != null) maybeRefreshTrackersAsync(appCtx)
         synchronized(sessionLock) {
             val existing = sessionManager
             if (existing != null && existing.isRunning) return existing
-            val sp = SettingsPack()
-                .connectionsLimit(200)
-                .activeDownloads(10)
-                .activeSeeds(4)
-                .activeLimit(20)
-                .downloadRateLimit(0)
-                .uploadRateLimit(0)
-                .maxPeerlistSize(500)
-            sp.setBoolean(settings_pack.bool_types.enable_dht.swigValue(), true)
-            sp.setBoolean(settings_pack.bool_types.announce_to_all_trackers.swigValue(), true)
-            sp.setBoolean(settings_pack.bool_types.announce_to_all_tiers.swigValue(), true)
-            sp.setBoolean(settings_pack.bool_types.enable_lsd.swigValue(), true)
-            sp.setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), true)
-            sp.setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), true)
-            sp.setInteger(settings_pack.int_types.connection_speed.swigValue(), 100)
-            sp.setInteger(settings_pack.int_types.max_out_request_queue.swigValue(), 1500)
+
+            val listenPort = (49152..65000).random()
+            val sp = buildTunedSettings(listenPort)
+            val (params, restoredDht) = loadPersistedSessionParams(appCtx, sp)
+
             val sm = SessionManager()
-            sm.start(SessionParams(sp))
+            sm.start(params)
+            // Always apply tuned settings over restored DHT state
+            if (restoredDht) {
+                runCatching { sm.applySettings(sp) }
+            }
+            // Preserve SessionManager's internal alert mask while enabling
+            // storage_notification (1<<3) and piece_progress_notification (1<<22).
+            runCatching {
+                val currentMask = sm.settings()?.getInteger(settings_pack.int_types.alert_mask.swigValue()) ?: 0
+                val wantedBits = (1 shl 3) or (1 shl 22)
+                if ((currentMask and wantedBits) != wantedBits) {
+                    val maskPack = SettingsPack()
+                    maskPack.setInteger(
+                        settings_pack.int_types.alert_mask.swigValue(),
+                        currentMask or wantedBits,
+                    )
+                    sm.applySettings(maskPack)
+                }
+            }
+
             sessionManager = sm
-            Logs.log("TorrentDL", "libtorrent4j session started (max 200 peers, DHT/PEX/LSD on)")
+            Logs.log(
+                "TorrentDL",
+                "libtorrent4j 2.1.0-39 started (port=$listenPort, max 300 peers, " +
+                    "restoredDht=$restoredDht, DHT+TCP+MSE)",
+            )
             return sm
         }
     }
 
-    /** Stops the native session when no torrent downloads are active so it
-     *  consumes zero background CPU, network, or RAM when idle. */
-    fun stopIfIdle() {
-        if (activeDownloads.get() > 0) return
+    /** Persists DHT routing table and stops the native session when idle. */
+    fun stopIfIdle(ctx: Context? = null) {
+        if (activeUsers.get() > 0) return
         synchronized(sessionLock) {
-            if (activeDownloads.get() > 0) return
+            if (activeUsers.get() > 0) return
             val sm = sessionManager ?: return
             sessionManager = null
+            saveSessionState(sm, ctx?.applicationContext)
             runCatching { sm.stop() }
-            Logs.log("TorrentDL", "libtorrent4j session stopped (idle)")
+            Logs.log("TorrentDL", "libtorrent4j session stopped (idle, DHT state saved)")
         }
     }
 
     suspend fun download(
+        ctx: Context,
         task: DownloadTask,
         workDir: File,
         onProgress: suspend (DlProgress) -> Unit,
         isCancelled: () -> Boolean,
     ): File = withContext(Dispatchers.IO) {
         if (isCancelled()) throw DownloadCancelledException()
-        activeDownloads.incrementAndGet()
+        val appCtx = ctx.applicationContext
+        val session = acquireSession(appCtx)
         try {
-            val session = ensureSession()
             val metaFile = File(workDir, "meta.torrent")
-            val ti = resolveMetadata(session, task, workDir, metaFile, onProgress, isCancelled)
-            val hashHex = ti.infoHash().toHex()
-            val lock = hashLocks.getOrPut(hashHex) { Mutex() }
-            lock.withLock {
-                downloadWithInfo(session, ti, task, workDir, onProgress, isCancelled)
-            }
-        } finally {
-            activeDownloads.decrementAndGet()
-        }
-    }
-
-    private suspend fun resolveMetadata(
-        session: SessionManager,
-        task: DownloadTask,
-        workDir: File,
-        metaFile: File,
-        onProgress: suspend (DlProgress) -> Unit,
-        isCancelled: () -> Boolean,
-    ): TorrentInfo {
-        if (metaFile.exists() && metaFile.length() > 0L) {
-            runCatching { return TorrentInfo(metaFile) }
-            runCatching { metaFile.delete() }
-        }
-        if (isCancelled()) throw DownloadCancelledException()
-        val rawUrl = normalizeInput(task.url)
-        if (rawUrl.isBlank()) throw IOException("Invalid torrent or magnet link")
-
-        // Case 1: .torrent HTTP(S) URL (e.g. YTS)
-        if (rawUrl.startsWith("http://", ignoreCase = true) || rawUrl.startsWith("https://", ignoreCase = true)) {
-            onProgress(DlProgress(0L, -1L, 0L, 0L, speedBytesPerSec = 0L, statusDetail = "Fetching torrent file…"))
-            val bytes = fetchTorrentFileBytes(rawUrl, task.headers)
-            metaFile.writeBytes(bytes)
-            return TorrentInfo(metaFile)
-        }
-
-        // Case 2: Magnet URI — enrich with active public trackers and fetch metadata
-        val enrichedMagnet = appendFallbackTrackers(rawUrl)
-        val tmpDir = File(workDir, "meta_tmp").apply { mkdirs() }
-        try {
-            onProgress(
-                DlProgress(
-                    doneBytes = 0L,
-                    totalBytes = -1L,
-                    durationMs = 0L,
-                    doneDurationMs = 0L,
-                    speedBytesPerSec = 0L,
-                    statusDetail = "Fetching metadata…",
-                )
-            )
-            // 4 rounds x 20s = up to 80s total, immediately responsive to Pause/Cancel.
-            for (round in 1..4) {
-                if (isCancelled()) throw DownloadCancelledException()
-                if (round > 1) {
+            val ti = resolveTorrentInfo(
+                ctx = appCtx,
+                session = session,
+                rawLink = task.url,
+                headers = task.headers,
+                workDir = workDir,
+                metaFile = metaFile,
+                onStatus = { detail ->
                     onProgress(
                         DlProgress(
                             doneBytes = 0L,
@@ -239,10 +405,102 @@ object TorrentDownloadEngine {
                             durationMs = 0L,
                             doneDurationMs = 0L,
                             speedBytesPerSec = 0L,
-                            statusDetail = "Fetching metadata (attempt $round/4)…",
+                            statusDetail = detail,
                         )
                     )
-                }
+                },
+                isCancelled = isCancelled,
+            )
+            val hashHex = ti.infoHash().toHex()
+            val lock = hashLocks.getOrPut(hashHex) { Mutex() }
+            lock.withLock {
+                downloadWithInfo(appCtx, session, ti, task, workDir, onProgress, isCancelled)
+            }
+        } finally {
+            saveSessionState(session, appCtx)
+            releaseSession()
+        }
+    }
+
+    /** Shared handle attachment for both downloads and streaming: cleans any
+     *  stale handle for this infoHash, attaches priorities + optional resumeFile,
+     *  waits for a valid TorrentHandle, injects active trackers, and announces. */
+    internal suspend fun attachTorrentHandle(
+        ctx: Context?,
+        session: SessionManager,
+        ti: TorrentInfo,
+        payloadDir: File,
+        resumeFile: File?,
+        priorities: Array<Priority>,
+        flags: torrent_flags_t,
+        isCancelled: () -> Boolean,
+    ): TorrentHandle {
+        val hash = ti.infoHash()
+        session.find(hash)?.let { old ->
+            if (old.isValid) runCatching { session.remove(old) }
+            delay(150)
+        }
+        val validResume = resumeFile?.takeIf { it.exists() && it.length() > 0L }
+        session.download(ti, payloadDir, validResume, priorities, emptyList<TcpEndpoint>(), flags)
+
+        var handle: TorrentHandle? = null
+        for (wait in 0 until 50) {
+            if (isCancelled()) {
+                session.find(hash)?.let { if (it.isValid) runCatching { session.remove(it) } }
+                throw DownloadCancelledException()
+            }
+            val found = session.find(hash)
+            if (found != null && found.isValid) {
+                handle = found
+                break
+            }
+            delay(100)
+        }
+        val th = handle ?: throw IOException("Torrent engine could not initialize task")
+
+        for (tr in activeTrackers(ctx)) {
+            runCatching { th.addTracker(AnnounceEntry(tr)) }
+        }
+        runCatching { th.forceReannounce() }
+        runCatching { th.forceDHTAnnounce() }
+        return th
+    }
+
+    internal suspend fun resolveTorrentInfo(
+        ctx: Context?,
+        session: SessionManager,
+        rawLink: String,
+        headers: Map<String, String>,
+        workDir: File,
+        metaFile: File,
+        onStatus: suspend (String) -> Unit,
+        isCancelled: () -> Boolean,
+    ): TorrentInfo {
+        if (metaFile.exists() && metaFile.length() > 0L) {
+            runCatching { return TorrentInfo(metaFile) }
+            runCatching { metaFile.delete() }
+        }
+        if (isCancelled()) throw DownloadCancelledException()
+        val rawUrl = normalizeInput(rawLink)
+        if (rawUrl.isBlank()) throw IOException("Invalid torrent or magnet link")
+
+        // Case 1: .torrent HTTP(S) URL (e.g. YTS)
+        if (rawUrl.startsWith("http://", ignoreCase = true) || rawUrl.startsWith("https://", ignoreCase = true)) {
+            onStatus("Fetching torrent file…")
+            val bytes = fetchTorrentFileBytes(rawUrl, headers)
+            metaFile.writeBytes(bytes)
+            return TorrentInfo(metaFile)
+        }
+
+        // Case 2: Magnet URI — enrich with active public trackers and fetch metadata
+        val enrichedMagnet = appendFallbackTrackers(rawUrl, ctx)
+        val tmpDir = File(workDir, "meta_tmp").apply { mkdirs() }
+        try {
+            onStatus("Fetching metadata…")
+            // 4 rounds x 20s = up to 80s total, immediately responsive to Pause/Cancel.
+            for (round in 1..4) {
+                if (isCancelled()) throw DownloadCancelledException()
+                if (round > 1) onStatus("Fetching metadata (attempt $round/4)…")
                 val data = fetchMagnetCancellable(session, enrichedMagnet, 20, tmpDir, isCancelled)
                 if (data != null && data.isNotEmpty()) {
                     metaFile.writeBytes(data)
@@ -313,10 +571,10 @@ object TorrentDownloadEngine {
         }
     }
 
-    private fun appendFallbackTrackers(magnet: String): String {
+    internal fun appendFallbackTrackers(magnet: String, ctx: Context? = null): String {
         val sb = StringBuilder(magnet)
         val lower = magnet.lowercase()
-        for (tr in TRACKERS) {
+        for (tr in activeTrackers(ctx)) {
             val enc = URLEncoder.encode(tr, "UTF-8")
             if (!lower.contains(enc.lowercase()) && !lower.contains(tr.lowercase())) {
                 sb.append("&tr=").append(enc)
@@ -325,14 +583,19 @@ object TorrentDownloadEngine {
         return sb.toString()
     }
 
-    private fun selectTargetFileIndex(ti: TorrentInfo, task: DownloadTask): Int {
+    internal fun pickVideoFileIndex(
+        ti: TorrentInfo,
+        fileIdx: Int,
+        fileHint: String,
+        fileSize: Long,
+    ): Int {
         val files = ti.files()
         val count = files.numFiles()
         if (count <= 1) return 0
 
-        if (task.torrentFileIdx in 0 until count) return task.torrentFileIdx
+        if (fileIdx in 0 until count) return fileIdx
 
-        val hint = task.torrentFileHint.trim()
+        val hint = fileHint.trim()
         if (hint.isNotBlank()) {
             for (i in 0 until count) {
                 val p = files.filePath(i).trim()
@@ -345,9 +608,9 @@ object TorrentDownloadEngine {
                     return i
                 }
             }
-            if (task.torrentFileSize > 0L) {
+            if (fileSize > 0L) {
                 for (i in 0 until count) {
-                    if (files.fileSize(i) == task.torrentFileSize) return i
+                    if (files.fileSize(i) == fileSize) return i
                 }
             }
         }
@@ -381,6 +644,7 @@ object TorrentDownloadEngine {
     }
 
     private suspend fun downloadWithInfo(
+        appCtx: Context,
         session: SessionManager,
         ti: TorrentInfo,
         task: DownloadTask,
@@ -390,7 +654,7 @@ object TorrentDownloadEngine {
     ): File {
         val files = ti.files()
         val count = files.numFiles().coerceAtLeast(1)
-        val targetIdx = selectTargetFileIndex(ti, task)
+        val targetIdx = pickVideoFileIndex(ti, task.torrentFileIdx, task.torrentFileHint, task.torrentFileSize)
         val targetRelPath = files.filePath(targetIdx)
         val targetSize = files.fileSize(targetIdx)
         val torrentTitle = ti.name().trim().ifBlank { files.fileName(targetIdx).substringBeforeLast('.') }
@@ -399,46 +663,66 @@ object TorrentDownloadEngine {
             if (i == targetIdx) Priority.DEFAULT else Priority.IGNORE
         }
         val payloadDir = File(workDir, "payload").apply { mkdirs() }
+        val resumeFile = File(workDir, "resume.dat")
+        val hashHex = ti.infoHash().toHex()
 
-        // Clear any lingering handle for this infoHash before attaching fresh priorities.
-        val hash = ti.infoHash()
-        session.find(hash)?.let { old ->
-            if (old.isValid) runCatching { session.remove(old) }
-            delay(150)
+        val pendingResumeLatch = AtomicReference<CountDownLatch?>(null)
+        val resumeListener = object : AlertListener {
+            override fun types(): IntArray = intArrayOf(
+                AlertType.SAVE_RESUME_DATA.swig(),
+                AlertType.SAVE_RESUME_DATA_FAILED.swig(),
+            )
+
+            override fun alert(alert: Alert<*>) {
+                if (alert is SaveResumeDataAlert) {
+                    val h = runCatching { alert.handle().infoHash().toHex() }.getOrNull()
+                    if (h != hashHex) return
+                    runCatching {
+                        val buf = AddTorrentParams.writeResumeData(alert.params()).bencode()
+                        if (buf != null && buf.isNotEmpty()) {
+                            val tmp = File(workDir, "resume.dat.tmp")
+                            tmp.writeBytes(buf)
+                            if (!tmp.renameTo(resumeFile)) {
+                                resumeFile.writeBytes(buf)
+                                tmp.delete()
+                            }
+                        }
+                    }
+                    pendingResumeLatch.getAndSet(null)?.countDown()
+                } else if (alert.type() == AlertType.SAVE_RESUME_DATA_FAILED) {
+                    pendingResumeLatch.getAndSet(null)?.countDown()
+                }
+            }
         }
 
-        session.download(ti, payloadDir, null, priorities, emptyList<TcpEndpoint>(), torrent_flags_t())
-
-        var handle: TorrentHandle? = null
-        for (wait in 0 until 50) {
-            if (isCancelled()) {
-                session.find(hash)?.let { if (it.isValid) runCatching { session.remove(it) } }
-                throw DownloadCancelledException()
-            }
-            val found = session.find(hash)
-            if (found != null && found.isValid) {
-                handle = found
-                break
-            }
-            delay(100)
+        session.addListener(resumeListener)
+        val th = try {
+            attachTorrentHandle(
+                ctx = appCtx,
+                session = session,
+                ti = ti,
+                payloadDir = payloadDir,
+                resumeFile = resumeFile,
+                priorities = priorities,
+                flags = torrent_flags_t(),
+                isCancelled = isCancelled,
+            )
+        } catch (t: Throwable) {
+            runCatching { session.removeListener(resumeListener) }
+            throw t
         }
-        val th = handle ?: throw IOException("Torrent engine could not initialize task")
 
         Logs.log(
             "TorrentDL",
             "started '${torrentTitle.take(50)}' file=${targetIdx + 1}/$count " +
-                "(${targetSize / 1048576} MB) path=$targetRelPath",
+                "(${targetSize / 1048576} MB) fastResume=${resumeFile.exists()} path=$targetRelPath",
         )
 
-        // Inject fallback trackers and trigger immediate peer discovery.
-        for (tr in TRACKERS) {
-            runCatching { th.addTracker(AnnounceEntry(tr)) }
-        }
-        runCatching { th.forceReannounce() }
-        runCatching { th.forceDHTAnnounce() }
-
         var lastReannounce = System.currentTimeMillis()
+        var lastResumeSave = System.currentTimeMillis()
         var reportedName = false
+        var completed = false
+
         try {
             while (true) {
                 if (isCancelled()) throw DownloadCancelledException()
@@ -498,24 +782,40 @@ object TorrentDownloadEngine {
                         (totalBytes > 0L && doneBytes >= totalBytes)
                     )
                 if (fileComplete) {
+                    completed = true
                     Logs.log("TorrentDL", "completed '${torrentTitle.take(50)}' ($doneBytes bytes)")
                     break
                 }
 
-                // Periodically re-announce if swarm is quiet so mobile network switches recover fast.
                 val now = System.currentTimeMillis()
-                if (peers < 5 && now - lastReannounce > 25_000L) {
+                // Periodically re-announce until swarm saturates so mobile links ramp fast.
+                if (peers < 20 && now - lastReannounce > 18_000L) {
                     lastReannounce = now
                     runCatching { th.forceReannounce() }
                     runCatching { th.forceDHTAnnounce() }
+                }
+                // Checkpoint fast-resume data every 30s so unexpected kills resume instantaneously.
+                if (!checking && doneBytes > 0L && now - lastResumeSave > 30_000L) {
+                    lastResumeSave = now
+                    runCatching { th.saveResumeData() }
                 }
 
                 delay(400)
             }
         } finally {
-            // Always detach handle on completion, pause, or error so seeding
-            // stops immediately; files remain on disk for export or resume.
+            // Flush fast-resume data on pause/error before detaching the handle.
+            if (!completed && th.isValid) {
+                val latch = CountDownLatch(1)
+                pendingResumeLatch.set(latch)
+                if (runCatching { th.saveResumeData() }.isSuccess) {
+                    runCatching { latch.await(800, TimeUnit.MILLISECONDS) }
+                }
+                pendingResumeLatch.set(null)
+            } else if (completed) {
+                runCatching { resumeFile.delete() }
+            }
             if (th.isValid) runCatching { session.remove(th) }
+            runCatching { session.removeListener(resumeListener) }
         }
 
         val outFile = File(payloadDir, targetRelPath)

@@ -123,7 +123,7 @@ object DownloadEngine {
         val isHls = !isTorrent && (task.isM3u8 || task.url.substringBefore('?').lowercase().contains(".m3u8"))
 
         if (isTorrent) {
-            val file = TorrentDownloadEngine.download(task, workDir, onProgress, isCancelled)
+            val file = TorrentDownloadEngine.download(ctx, task, workDir, onProgress, isCancelled)
             if (task.kind == DownloadKind.EXPORT) {
                 onConverting()
                 val ext = file.extension.ifBlank { "mp4" }

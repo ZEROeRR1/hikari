@@ -70,7 +70,7 @@ class DownloadService : Service() {
 
     override fun onDestroy() {
         supervisor.cancel()
-        TorrentDownloadEngine.stopIfIdle()
+        TorrentDownloadEngine.stopIfIdle(applicationContext)
         super.onDestroy()
     }
 
