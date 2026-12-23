@@ -440,11 +440,11 @@
 -dontwarn org.hany18h.parsers.**
 
 # ---------------------------------------------------------------------------
-# Dub audio / AI Dub (sherpa-onnx offline voices, speaker scan, subtitle from voice)
-# The speaker / speech-to-text classes are reached by NAME (reflection) and the
-# voice classes call into native code, so shrinking must leave them whole.
+# Built-in BitTorrent downloader (libtorrent4j SWIG/JNI bindings)
+# Native libtorrent4j.so resolves these classes and callbacks by name via JNI.
 # ---------------------------------------------------------------------------
--keep class com.k2fsa.sherpa.onnx.** { *; }
+-keep class org.libtorrent4j.** { *; }
+-dontwarn org.libtorrent4j.**
 -keepclasseswithmembernames class * { native <methods>; }
 -dontwarn org.apache.commons.compress.**
 -dontwarn org.tukaani.**

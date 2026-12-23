@@ -84,6 +84,7 @@ android {
         }
         jniLibs {
             useLegacyPackaging = true
+            pickFirsts += "**/libc++_shared.so"
         }
     }
 }
@@ -133,6 +134,9 @@ dependencies {
     implementation(files("libs/quickjs-kt-android-1.0.5-nuvio.aar"))
     implementation("org.apache.commons:commons-compress:1.26.0")
     implementation("com.github.recloudstream:torrentserver:7861970")
+    implementation("org.libtorrent4j:libtorrent4j:2.1.0-35")
+    implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-35")
+    implementation("org.libtorrent4j:libtorrent4j-android-arm:2.1.0-35")
     implementation(libs.androidx.core.ktx)
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.webkit:webkit:1.12.1")
