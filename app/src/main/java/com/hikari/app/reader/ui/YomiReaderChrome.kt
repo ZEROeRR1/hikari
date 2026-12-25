@@ -1082,7 +1082,6 @@ private fun ColumnScope.SettingsReadingModeTab(
             onCheckedChange = { onToggleSeriesOverride() },
         )
     }
-    TranslateDubSection(translateUi)
     SectionCard("Reading mode") {
         val modes = listOf(
             "Paged left-to-right" to ReaderMode.LEFT_TO_RIGHT,
