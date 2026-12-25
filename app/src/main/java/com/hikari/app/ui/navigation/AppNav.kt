@@ -51,7 +51,6 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
@@ -148,7 +147,6 @@ import com.hikari.app.ui.screens.MyStuffScreen
 import com.hikari.app.ui.screens.SearchScreen
 import com.hikari.app.ui.screens.SettingsScreen
 import com.hikari.app.ui.screens.StatsScreen
-import com.hikari.app.ui.screens.TelegramScreen
 import com.hikari.app.ui.screens.TmdbGridScreen
 import com.hikari.app.ui.screens.TrackerShelfScreen
 import com.hikari.app.ui.components.hikariWobble
@@ -865,7 +863,6 @@ val BottomTabs = listOf(
     // Stats is the other off-by-default tab (Settings → Taskbar buttons): a
     // page about what you have already watched, not something to browse to.
     BottomTab(Routes.STATS, "Stats", Icons.Filled.BarChart),
-    BottomTab(Routes.TELEGRAM, "Telegram", Icons.Filled.Send),
     BottomTab(Routes.WEBSITES, "Websites", Icons.Filled.Public),
     BottomTab(Routes.EXTENSIONS, "Extensions", Icons.Filled.Extension),
     BottomTab(Routes.SETTINGS, "Settings", Icons.Filled.Settings),
@@ -900,8 +897,6 @@ fun AppRoot(themeKey: String = HikariThemeMode.DEFAULT.key) {
     // the user has already watched, and the taskbar is for getting somewhere.
     val statsTabFlow = remember { app.store.statsTabFlow() }
     val statsTabOn by statsTabFlow.collectAsState(initial = false)
-    val telegramTabFlow = remember { app.store.telegramTabFlow() }
-    val telegramTabOn by telegramTabFlow.collectAsState(initial = true)
     val websitesTabFlow = remember { app.store.websitesTabFlow() }
     val websitesTabOn by websitesTabFlow.collectAsState(initial = false)
     val visibleTabs: Set<String> = buildSet {
@@ -909,7 +904,6 @@ fun AppRoot(themeKey: String = HikariThemeMode.DEFAULT.key) {
         if (!iptvTabOn) add(Routes.IPTV)
         if (!mangaTabOn) add(Routes.MANGA)
         if (!statsTabOn) add(Routes.STATS)
-        if (!telegramTabOn) add(Routes.TELEGRAM)
         if (!websitesTabOn) add(Routes.WEBSITES)
     }
     // How the bar itself is drawn (Settings → App Layout → Taskbar & navigation).
@@ -1182,9 +1176,6 @@ fun AppRoot(themeKey: String = HikariThemeMode.DEFAULT.key) {
             composable(Routes.LIVETV_CALENDAR) { HeroScope { LiveTvCalendarScreen(nav) } }
             composable(Routes.EXTENSIONS) { HeroScope { ExtensionsScreen(nav) } }
             composable(Routes.WEBSITES) { HeroScope { WebSitesScreen(nav) } }
-            // The Telegram tab (off by default — see Routes.TELEGRAM): the public
-            // channels the user added, played in this app's own player.
-            composable(Routes.TELEGRAM) { HeroScope { TelegramScreen(nav) } }
             // ---- Manga (the off-by-default tab, its detail page and reader) ----
             composable(Routes.MANGA) { HeroScope { MangaScreen(nav) } }
             composable(
