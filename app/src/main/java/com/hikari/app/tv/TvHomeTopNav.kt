@@ -123,7 +123,6 @@ private fun tvTopBarHighlight(route: String?): String? = when (route) {
     Routes.MANGA,
     Routes.IPTV,
     Routes.STATS,
-    Routes.TELEGRAM,
     Routes.COLLECTIONS -> Routes.SETTINGS
     else -> route
 }
