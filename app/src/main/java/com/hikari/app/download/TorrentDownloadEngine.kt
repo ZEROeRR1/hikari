@@ -1,6 +1,9 @@
 package com.hikari.app.download
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import com.hikari.app.data.Logs
 import com.hikari.app.net.Http
 import com.hikari.app.net.PlayerHttp
@@ -35,6 +38,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -55,6 +59,19 @@ object TorrentDownloadEngine {
     private val sessionLock = Any()
     private var sessionManager: SessionManager? = null
     private val activeUsers = AtomicInteger(0)
+
+    /** Active torrent handles (downloads + streams) notified on network handoff. */
+    private val activeHandles = ConcurrentHashMap<String, TorrentHandle>()
+
+    /** Connectivity callback for instant 4G/5G <-> Wi-Fi socket recovery. */
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var networkCm: ConnectivityManager? = null
+    private val lastNetworkId = AtomicLong(0L)
+    private val lastReopenMs = AtomicLong(0L)
+
+    /** Upload cap during active downloads/streams (200 KiB/s) so asymmetric
+     *  mobile 4G/5G uplinks don't saturate and delay incoming TCP ACKs. */
+    private const val MOBILE_UPLOAD_LIMIT_BPS = 200 * 1024
 
     /** Serializes two tasks sharing the exact same infoHash (e.g. two episodes
      *  from one season pack) while distinct torrents run fully in parallel. */
@@ -233,7 +250,7 @@ object TorrentDownloadEngine {
             .activeSeeds(4)
             .activeLimit(20)
             .downloadRateLimit(0)
-            .uploadRateLimit(0)
+            .uploadRateLimit(MOBILE_UPLOAD_LIMIT_BPS)
             .maxPeerlistSize(1000)
 
         // Random high port + explicit DHT bootstrap + DHT always active alongside trackers
@@ -356,22 +373,97 @@ object TorrentDownloadEngine {
             }
 
             sessionManager = sm
+            registerNetworkCallbackLocked(appCtx)
             Logs.log(
                 "TorrentDL",
                 "libtorrent4j 2.1.0-39 started (port=$listenPort, max 300 peers, " +
-                    "restoredDht=$restoredDht, DHT+TCP+MSE)",
+                    "ulCap=${MOBILE_UPLOAD_LIMIT_BPS / 1024}KB/s, restoredDht=$restoredDht, DHT+TCP+MSE)",
             )
             return sm
         }
     }
 
-    /** Persists DHT routing table and stops the native session when idle. */
+    /** Registers a default-network observer so switching between Wi-Fi and
+     *  4G/5G immediately reopens libtorrent sockets and re-announces active
+     *  handles instead of waiting for peer timeouts. Caller holds [sessionLock]. */
+    private fun registerNetworkCallbackLocked(appCtx: Context?) {
+        if (appCtx == null || networkCallback != null) return
+        val cm = runCatching {
+            appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        }.getOrNull() ?: return
+        lastNetworkId.set(0L)
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val netId = runCatching { network.networkHandle }.getOrDefault(network.hashCode().toLong())
+                val prev = lastNetworkId.getAndSet(netId)
+                // Skip the initial registration callback; only reopen on real handoffs.
+                if (prev != 0L && prev != netId) {
+                    onNetworkChanged("network handoff")
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val netId = runCatching { network.networkHandle }.getOrDefault(network.hashCode().toLong())
+                val prev = lastNetworkId.get()
+                if (prev != 0L && prev != netId &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                ) {
+                    lastNetworkId.set(netId)
+                    onNetworkChanged("transport change")
+                }
+            }
+        }
+        if (runCatching { cm.registerDefaultNetworkCallback(cb) }.isSuccess) {
+            networkCm = cm
+            networkCallback = cb
+        }
+    }
+
+    /** Unregisters the network observer when the session shuts down. Caller holds [sessionLock]. */
+    private fun unregisterNetworkCallbackLocked() {
+        val cb = networkCallback ?: return
+        val cm = networkCm
+        networkCallback = null
+        networkCm = null
+        lastNetworkId.set(0L)
+        if (cm != null) {
+            runCatching { cm.unregisterNetworkCallback(cb) }
+        }
+    }
+
+    private fun onNetworkChanged(reason: String) {
+        val now = System.currentTimeMillis()
+        val prevReopen = lastReopenMs.get()
+        if (now - prevReopen < 2_500L) return
+        if (!lastReopenMs.compareAndSet(prevReopen, now)) return
+
+        val sm = synchronized(sessionLock) { sessionManager } ?: return
+        if (!sm.isRunning) return
+        runCatching { sm.reopenNetworkSockets() }
+        var reannounced = 0
+        for (entry in activeHandles.entries) {
+            val th = entry.value
+            if (th.isValid) {
+                runCatching { th.forceReannounce() }
+                runCatching { th.forceDHTAnnounce() }
+                reannounced++
+            } else {
+                activeHandles.remove(entry.key, th)
+            }
+        }
+        Logs.log("TorrentDL", "reopened sockets on $reason (re-announced $reannounced active torrent(s))")
+    }
+
+    /** Persists DHT routing table, unregisters network callback, and stops the
+     *  native session when idle. */
     fun stopIfIdle(ctx: Context? = null) {
         if (activeUsers.get() > 0) return
         synchronized(sessionLock) {
             if (activeUsers.get() > 0) return
             val sm = sessionManager ?: return
             sessionManager = null
+            unregisterNetworkCallbackLocked()
+            activeHandles.clear()
             saveSessionState(sm, ctx?.applicationContext)
             runCatching { sm.stop() }
             Logs.log("TorrentDL", "libtorrent4j session stopped (idle, DHT state saved)")
@@ -458,12 +550,18 @@ object TorrentDownloadEngine {
         }
         val th = handle ?: throw IOException("Torrent engine could not initialize task")
 
+        activeHandles[hash.toHex()] = th
         for (tr in activeTrackers(ctx)) {
             runCatching { th.addTracker(AnnounceEntry(tr)) }
         }
         runCatching { th.forceReannounce() }
         runCatching { th.forceDHTAnnounce() }
         return th
+    }
+
+    internal fun detachTorrentHandle(session: SessionManager, hashHex: String, th: TorrentHandle) {
+        activeHandles.remove(hashHex, th)
+        if (th.isValid) runCatching { session.remove(th) }
     }
 
     internal suspend fun resolveTorrentInfo(
@@ -814,7 +912,7 @@ object TorrentDownloadEngine {
             } else if (completed) {
                 runCatching { resumeFile.delete() }
             }
-            if (th.isValid) runCatching { session.remove(th) }
+            detachTorrentHandle(session, hashHex, th)
             runCatching { session.removeListener(resumeListener) }
         }
 

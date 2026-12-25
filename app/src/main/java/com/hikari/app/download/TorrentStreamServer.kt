@@ -209,13 +209,21 @@ object TorrentStreamServer {
         }
     }
 
-    /** Stops any active torrent stream, removes its listener & libtorrent
-     *  handle, wipes temporary stream bytes, and saves DHT state if idle. */
+    /** Stops any active torrent stream, shuts down the idle loopback HTTP
+     *  server socket, removes its listener & libtorrent handle, wipes temporary
+     *  stream bytes, and saves DHT state if idle. */
     fun stopActive(ctx: Context? = null) {
         val prev: ActiveStream?
+        val idleServer: LocalHttpServer?
         synchronized(lock) {
             prev = active
             active = null
+            idleServer = httpServer
+            httpServer = null
+        }
+        if (idleServer != null) {
+            runCatching { idleServer.stop() }
+            Logs.log("TorrentStream", "local HTTP server stopped (idle)")
         }
         if (prev != null) {
             prev.alive.set(false)
@@ -226,9 +234,7 @@ object TorrentStreamServer {
                 prev.pieceLock.unlock()
             }
             runCatching { prev.session.removeListener(prev.listener) }
-            runCatching {
-                if (prev.handle.isValid) prev.session.remove(prev.handle)
-            }
+            TorrentDownloadEngine.detachTorrentHandle(prev.session, prev.hashHex, prev.handle)
             runCatching { prev.workDir.deleteRecursively() }
             TorrentDownloadEngine.releaseSession()
             TorrentDownloadEngine.stopIfIdle(ctx)
