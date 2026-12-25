@@ -89,20 +89,6 @@ android {
     }
 }
 
-val tdJniStageDir = layout.buildDirectory.dir("td-jni")
-val stageTdJniLibs = tasks.register<Sync>("stageTdJniLibs") {
-    from(layout.projectDirectory.dir("src/main/jniLibs")) {
-        include("**/libcxx_shared.so")
-    }
-    into(tdJniStageDir)
-    rename { name -> if (name == "libcxx_shared.so") "libc++_shared.so" else name }
-}
-android.sourceSets.getByName("main").jniLibs.srcDir(tdJniStageDir)
-tasks.matching {
-    it.name.contains("JniLibFolders") || it.name.contains("NativeLibs") ||
-        it.name.contains("NativeDebugMetadata")
-}.configureEach { dependsOn(stageTdJniLibs) }
-
 val cloudstreamRawJar = file("libs/cloudstream3.jar")
 val cloudstreamCleanJar = tasks.register<org.gradle.api.tasks.bundling.Jar>("cloudstreamJarClean") {
     archiveFileName.set("cloudstream3-clean.jar")
@@ -177,13 +163,6 @@ dependencies {
     }
     implementation("androidx.recyclerview:recyclerview:1.4.0")
     implementation("androidx.viewpager:viewpager:1.1.0")
-    implementation("com.google.mlkit:text-recognition:16.0.1")
-    implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
-    implementation("com.google.mlkit:text-recognition-korean:16.0.1")
-    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
-    implementation("com.google.mlkit:text-recognition-devanagari:16.0.1")
-    implementation("com.google.mlkit:translate:17.0.3")
-    implementation("com.google.mlkit:language-id:17.0.6")
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.serialization.json.okio)
     implementation(libs.kotlinx.serialization.protobuf)
