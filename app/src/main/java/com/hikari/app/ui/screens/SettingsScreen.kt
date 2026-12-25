@@ -1487,13 +1487,6 @@ fun SettingsScreen(nav: NavHostController) {
                         onClick = { Routes.navigateTab(nav, Routes.IPTV) },
                     )
                 }
-                item(key = "tv-left-telegram") {
-                    TvLeftRow(
-                        icon = Icons.Filled.Send,
-                        title = tr("Telegram"),
-                        onClick = { Routes.navigateTab(nav, Routes.TELEGRAM) },
-                    )
-                }
                 item(key = "tv-left-websites") {
                     TvLeftRow(
                         icon = Icons.Filled.Public,
@@ -2459,22 +2452,19 @@ private fun TaskbarCard(app: HikariApp) {
     // Stats is the third off-by-default button (see AppStore.statsTabFlow).
     val statsFlow = remember { app.store.statsTabFlow() }
     val statsTab by statsFlow.collectAsState(initial = false)
-    val telegramFlow = remember { app.store.telegramTabFlow() }
-    val telegramTab by telegramFlow.collectAsState(initial = true)
     val websitesFlow = remember { app.store.websitesTabFlow() }
     val websitesTab by websitesFlow.collectAsState(initial = false)
     fun shown(tab: BottomTab): Boolean = when (tab.route) {
         Routes.IPTV -> iptvTab
         Routes.MANGA -> mangaTab
         Routes.STATS -> statsTab
-        Routes.TELEGRAM -> telegramTab
         Routes.WEBSITES -> websitesTab
         else -> tab.route !in hidden
     }
-    val extras = setOf(Routes.IPTV, Routes.MANGA, Routes.STATS, Routes.TELEGRAM, Routes.WEBSITES)
+    val extras = setOf(Routes.IPTV, Routes.MANGA, Routes.STATS, Routes.WEBSITES)
     val coreVisible = BottomTabs.filter { it.route !in extras && it.route !in hidden }
     val visibleCount = coreVisible.size + (if (iptvTab) 1 else 0) + (if (mangaTab) 1 else 0) +
-        (if (statsTab) 1 else 0) + (if (telegramTab) 1 else 0) + (if (websitesTab) 1 else 0)
+        (if (statsTab) 1 else 0) + (if (websitesTab) 1 else 0)
     val labelsFlow = remember { app.store.tabLabelsFlow() }
     val labels by labelsFlow.collectAsState(initial = true)
 
@@ -2538,13 +2528,6 @@ private fun TaskbarCard(app: HikariApp) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    if (tab.route == Routes.TELEGRAM) {
-                        Text(
-                            tr("Off by default — switch on to watch your Telegram channels"),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
                     if (tab.route == Routes.WEBSITES) {
                         Text(
                             tr("Off by default — switch on to browse your saved websites"),
@@ -2568,7 +2551,6 @@ private fun TaskbarCard(app: HikariApp) {
                             Routes.IPTV -> app.store.setIptvTab(on)
                             Routes.MANGA -> app.store.setMangaTab(on)
                             Routes.STATS -> app.store.setStatsTab(on)
-                            Routes.TELEGRAM -> app.store.setTelegramTab(on)
                             Routes.WEBSITES -> app.store.setWebsitesTab(on)
                             else -> app.store.setTabHidden(tab.route, !on)
                         }

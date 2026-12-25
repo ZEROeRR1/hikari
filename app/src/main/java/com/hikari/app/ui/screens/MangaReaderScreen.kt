@@ -345,12 +345,9 @@ fun MangaReaderScreen(
     val viewerRef = remember(chapter) { mutableStateOf<WebtoonViewer?>(null) }
     val pagerRef = remember(chapter) { mutableStateOf<PagerViewer?>(null) }
 
-    LaunchedEffect(Unit) { MangaTranslateRuntime.configure(app) }
+    val translateEffective = MangaTranslateSettings.DEFAULTS
 
-    val translateEffective = translateSeries[key]?.let { MangaTranslateSettings.fromJson(it) }
-        ?: translateGlobal
-
-    LaunchedEffect(translateEffective) { MangaTranslateRuntime.settings = translateEffective }
+    LaunchedEffect(Unit) { MangaTranslateRuntime.settings = MangaTranslateSettings.DEFAULTS }
 
     fun saveTranslateSeries(next: Map<String, String>) {
         translateSeries = next
