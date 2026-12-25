@@ -323,7 +323,7 @@ class PlayerActivity : ComponentActivity() {
      *  Effects only — resolution and rendition are never touched. */
     private var batterySaverOn = false
 
-    /** The URL the current player instance was built for (Telegram cleanup). */
+    /** The URL the current player instance was built for. */
     private var lastPlayedUrl: String = ""
 
     private val dropWatcher = object : AnalyticsListener {
@@ -838,13 +838,6 @@ class PlayerActivity : ComponentActivity() {
         silentDecoderRebuild()
     }
 
-
-    /** Deletes a played Telegram file's local bytes (see [Td.forgetPlayedFile]). */
-    private fun releaseTelegramFile(url: String) {
-        if (!url.startsWith("hikari-td:")) return
-        val id = RE_TD_ID.find(url)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: return
-        runCatching { com.hikari.app.telegram.Td.forgetPlayedFile(id) }
-    }
 
     /** The Player UI skin in force for this playback session (Settings → Player
      *  → Player UI). Read once here from [PlayerSkins.current] — the mirror that
@@ -9565,7 +9558,6 @@ class PlayerActivity : ComponentActivity() {
     private fun serverOption(source: PlayerSource, index: Int): GlassOption = GlassOption(
         label = serverLabel(source),
         sub = when {
-            source.url.startsWith("hikari-td:") -> "Telegram"
             source.local -> "Saved on this device"
             source.details.isNotBlank() -> {
                 val host = hostOf(source.url)
@@ -9586,7 +9578,6 @@ class PlayerActivity : ComponentActivity() {
         },
         badge = ServerMeta.sizeOf(source.name, source.details)
             ?: when {
-                source.url.startsWith("hikari-td:") -> "Telegram"
                 source.local -> "Offline"
                 source.torrentStream || source.isTorrent -> "Torrent"
                 source.isM3u8 -> "HLS"
@@ -14830,30 +14821,13 @@ class PlayerActivity : ComponentActivity() {
      * Start/resume thresholds keep media3's snappy defaults (1 s to start,
      * 2 s to resume after a stall): a longer resume threshold would only make
      * the spinner itself last longer.
-     *
-     * Telegram videos ([isTd]) ride MTProto instead of HTTP: no CDN, bursty
-     * throughput that often dips under the bitrate mid-play. Starting is
-     * already fast (TdFileDataSource primes 128KB, not the whole window), so
-     * what "buffers too much" means there is the STALL LOOP — resume on 2s of
-     * media, stall again seconds later. The TD policy keeps the 1s start but
-     * resumes only on an 8s cushion inside a deeper RAM buffer, so one dip
-     * costs one pause instead of ten. RAM only: TDLib's on-disk store and the
-     * video quality are untouched.
      */
-    private fun buildLoadControl(isTd: Boolean = false): DefaultLoadControl {
+    private fun buildLoadControl(): DefaultLoadControl {
         val slowNet = NetTuning.slowConnection
-        val minBuf = if (isTd) 90_000 else 60_000
-        val maxBuf = if (isTd) 180_000 else 150_000
-        val startBuf = when {
-            isTd -> 1_000
-            slowNet -> 1_800
-            else -> 1_000
-        }
-        val rebuf = when {
-            isTd -> 8_000
-            slowNet -> 4_500
-            else -> 3_000
-        }
+        val minBuf = 60_000
+        val maxBuf = 150_000
+        val startBuf = if (slowNet) 1_800 else 1_000
+        val rebuf = if (slowNet) 4_500 else 3_000
         return DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 minBuf,   // minBufferMs — steady-state bank to keep topped up
@@ -15294,17 +15268,6 @@ class PlayerActivity : ComponentActivity() {
         // A new URL re-arms the live alternative-feed hunt; re-opens of the
         // same URL keep its spent mark (see liveFailoverSpentUrl).
         if (src.url != lastPlayedUrl) liveFailoverSpentUrl = ""
-        // A Telegram video's cold-start cost is resolving the file reference
-        // and pulling the first chunk over MTProto. Tapping a video prewarms
-        // it, but deep links / resumes / server switches skip that tap — so
-        // kick it here too. Idempotent (Td.request replaces same-offset work),
-        // and the player's own window request supersedes it at the same offset.
-        if (src.url.startsWith("hikari-td:")) {
-            runCatching {
-                val id = com.hikari.app.telegram.TdFileDataSource.fileIdOf(src.url)
-                if (id != 0) com.hikari.app.telegram.Td.prewarm(id)
-            }
-        }
         // Remember what we've actually handed to ExoPlayer this session — a
         // later re-extraction usually repeats most of these URLs, and freshIndex
         // must not pick one we already know dies.
@@ -15345,12 +15308,6 @@ class PlayerActivity : ComponentActivity() {
             old.removeListener(listener)
             old.removeAnalyticsListener(dropWatcher)
             old.release()
-        }
-        // Leaving a Telegram video: its local bytes are dropped now that no
-        // player reads them (re-opening the SAME url for an effects re-arm
-        // keeps them — the new player is about to read the same file).
-        if (lastPlayedUrl.isNotBlank() && lastPlayedUrl != src.url) {
-            releaseTelegramFile(lastPlayedUrl)
         }
         playerView?.player = null
         firstFrameTask?.let { bufferingWatchdog.removeCallbacks(it) }
@@ -15490,13 +15447,7 @@ class PlayerActivity : ComponentActivity() {
         // routes file:/data:/content: locally and hands everything else to
         // OkHttp, so the network behaviour (UA, headers, retry policy) is
         // unchanged.
-        val dataSourceFactory: DataSource.Factory = com.hikari.app.telegram.TdDataSourceFactory(
-            // …and a hikari-td: URI is answered by TDLib instead of HTTP, which
-            // is what plays a video that lives in the user's Telegram account
-            // (see com.hikari.app.telegram.TdFileDataSource). Everything else
-            // goes through the chain below, exactly as before.
-            DefaultDataSource.Factory(this, networkFactory)
-        )
+        val dataSourceFactory: DataSource.Factory = DefaultDataSource.Factory(this, networkFactory)
 
         // DRM-protected sources (ClearKey/Widevine) get a matching media3 DRM
         // session manager; without it ExoPlayer opens the encrypted manifest
@@ -15562,9 +15513,8 @@ class PlayerActivity : ComponentActivity() {
                     )
             )
             .setMediaSourceFactory(mediaSourceFactory)
-            // Deep-buffer, stall-resistant buffering policy — Telegram videos
-            // get the MTProto-tuned variant (see buildLoadControl).
-            .setLoadControl(buildLoadControl(src.url.startsWith("hikari-td:")))
+            // Deep-buffer, stall-resistant buffering policy.
+            .setLoadControl(buildLoadControl())
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
             // Hold the CPU + Wi-Fi radio awake for the whole session (including
             // PiP/background audio). A radio that drops into power-save
@@ -17450,22 +17400,12 @@ class PlayerActivity : ComponentActivity() {
         watchdogTask?.let { bufferingWatchdog.removeCallbacks(it) }
         watchdogTask = null
         val torrent = currentIndex in sources.indices && sources[currentIndex].torrentStream
-        // A Telegram video is streamed out of TDLib over MTProto: there is no CDN
-        // in front of it, the file reference has to be resolved and the first
-        // chunk pulled from Telegram's own servers, and the data source holds the
-        // read until those bytes are on disk (see TdFileDataSource). Holding it to
-        // 20s declared every Telegram video a dead server while the download was
-        // still legitimately starting, which is the reported "Playback failed /
-        // Server is not responding (still buffering after 20s)".
-        val telegram = currentIndex in sources.indices &&
-            sources[currentIndex].url.startsWith(com.hikari.app.telegram.TdFileDataSource.SCHEME + "://")
         // A live channel gets the live budget, not the file budget — and, more
         // importantly, a different ANSWER when it runs out (see the task below).
         val liveHint = isLiveSource(sources.getOrNull(currentIndex))
         val budget = waitBudget ?: when {
             liveHint -> liveStartBudgetMs
             torrent -> 50_000L
-            telegram -> com.hikari.app.telegram.TdFileDataSource.PLAYER_START_BUDGET_MS
             else -> 20_000L
         }
         val task = Runnable {
@@ -21634,11 +21574,7 @@ class PlayerActivity : ComponentActivity() {
             p.release()
         }
         player = null
-        // Last Telegram file's local bytes go with the session (see [Td.forgetPlayedFile]).
-        if (lastPlayedUrl.isNotBlank()) {
-            releaseTelegramFile(lastPlayedUrl)
-            lastPlayedUrl = ""
-        }
+        lastPlayedUrl = ""
         // The booster's gain stage dies with the player's audio sink — nothing
         // platform-side to release by hand. Drop the reference with the player.
         volumeBoostProcessor = null
@@ -21755,7 +21691,6 @@ class PlayerActivity : ComponentActivity() {
         private const val STATS_FLUSH_SECONDS = 60L
 
         // Pre-compiled Regex patterns (avoid Pattern.compile() allocations on UI/hot paths)
-        private val RE_TD_ID = Regex("[?&]id=(\\d+)")
         private val RE_HTTP_STATUS = Regex("Response code: (\\d{3})")
         private val RE_HEIGHT_4K = Regex("(?i)\\b(4k|uhd|2160p?)\\b")
         private val RE_HEIGHT_480 = Regex("(?i)\\b(854x480|480p?)\\b")
