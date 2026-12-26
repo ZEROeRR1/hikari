@@ -2644,10 +2644,8 @@ class PlayerActivity : ComponentActivity() {
         // [flushWatchSeconds]), so a session is never lost to a crash.
         startStatsTicker()
 
-        // Picture-in-picture: explicit pip button (top bar) plus YouTube-style
-        // auto-enter when the user leaves the player with video playing (12+).
-        // minSdk is 24, so the whole feature is gated on SDK >= 26 (API 26
-        // introduced PiP).
+        // Picture-in-picture: manual-only via the explicit PiP button (auto-PiP
+        // on Home/app-switch is disabled). Gated on SDK >= 26.
         val pipBtn = findViewById<TextView>(R.id.pip_btn)
         if (Build.VERSION.SDK_INT >= 26) {
             registerPipReceiver()
@@ -3600,7 +3598,7 @@ class PlayerActivity : ComponentActivity() {
         pipReceiverRegistered = false
     }
 
-    private fun buildPipParams(forceAutoEnter: Boolean? = null): PictureInPictureParams {
+    private fun buildPipParams(): PictureInPictureParams {
         val p = player
         val rawW = p?.videoSize?.width ?: 0
         val rawH = p?.videoSize?.height ?: 0
@@ -3638,7 +3636,7 @@ class PlayerActivity : ComponentActivity() {
             .setAspectRatio(ratio)
             .setActions(actions)
         if (Build.VERSION.SDK_INT >= 31) {
-            builder.setAutoEnterEnabled(forceAutoEnter ?: isPipAllowedNow())
+            builder.setAutoEnterEnabled(false)
         }
         return builder.build()
     }
@@ -3662,23 +3660,15 @@ class PlayerActivity : ComponentActivity() {
             return
         }
         try {
-            enterPictureInPictureMode(buildPipParams(forceAutoEnter = true))
+            enterPictureInPictureMode(buildPipParams())
         } catch (t: Throwable) {
             Toast.makeText(this, I18n.t("Picture-in-picture unavailable"), Toast.LENGTH_SHORT).show()
         }
     }
 
-    /** YouTube-style: leaving the player (Home, another app) while video is
-     *  actually playing drops into a PiP window instead of stopping playback.
-     *  Only used on API 26-30 — API 31+ has setAutoEnterEnabled(true) set in
-     *  onCreate, which would make this fire twice. */
-    @Suppress("DEPRECATION")
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (Build.VERSION.SDK_INT in 26..30) {
-            if (inPip || isFinishing) return
-            if (player?.isPlaying == true && isPipAllowedNow()) enterPip()
-        }
+        // Auto-PiP disabled: PiP only enters when the user explicitly taps the PiP button.
     }
 
     /** Strip every overlay in PiP so only the video shows in the small window,
@@ -21494,7 +21484,22 @@ class PlayerActivity : ComponentActivity() {
         // expand-safe one (pause + mute, dual pairing kept), restored by
         // onResume when the stop turns out to be an expand; the ✕ never
         // resumes, so it keeps the silence and the check finishes it.
-        if (pipExitSilenceArmed || pipExitPending) pipSilenceForPossibleExpand()
+        val pipNow = inPip || (Build.VERSION.SDK_INT >= 24 && isInPictureInPictureMode)
+        if (pipExitSilenceArmed || pipExitPending) {
+            pipSilenceForPossibleExpand()
+        } else if (!pipNow && !isChangingConfigurations) {
+            // Background audio disabled: pause playback whenever the player
+            // leaves the screen (Home, app switch, screen off). Manual PiP and
+            // configuration changes stay unaffected.
+            player?.let { p ->
+                runCatching { p.playWhenReady = false }
+                runCatching { p.pause() }
+            }
+            dualPlayer?.let { d ->
+                runCatching { d.playWhenReady = false }
+                runCatching { d.pause() }
+            }
+        }
         pipStoppedWithPending = pipExitPending
         if (com.lagradost.cloudstream3.CommonActivity.activity === this) {
             com.lagradost.cloudstream3.CommonActivity.setActivityInstance(null)
